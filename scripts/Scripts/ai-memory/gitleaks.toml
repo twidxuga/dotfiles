@@ -1,0 +1,56 @@
+# Generic leak rules for the public dotfiles repo. Org-specific terms never live here:
+# they come from the private stores (ai-memory terms) or the LEAK_TERMS CI secret.
+title = "ai-memory leak rules"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id          = "home-path"
+description = "Absolute user home path"
+regex       = '''/Users/[a-z]+/'''
+tags        = ["path"]
+
+[[rules]]
+id          = "email-address"
+description = "Email address"
+regex       = '''[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'''
+tags        = ["email"]
+
+  [[rules.allowlists]]
+  regexTarget = "match"
+  regexes = [
+    '''noreply@''',
+    '''@([A-Za-z0-9-]+\.)*example(\.[A-Za-z]+)?$''',
+    '''^twidxuga@gmail\.com$''',
+  ]
+
+[[rules]]
+id          = "slack-id"
+description = "Slack channel, user, group or workspace id"
+regex       = '''\b[CUGW]0[A-Z0-9]{8,10}\b'''
+tags        = ["slack"]
+
+[[rules]]
+id          = "ticket-reference"
+description = "Issue tracker reference such as name#123"
+regex       = '''\b[a-z-]+#\d{2,}\b'''
+tags        = ["ticket"]
+
+[[rules]]
+id          = "aws-arn-account"
+description = "AWS ARN carrying an account id"
+regex       = '''arn:aws:[^:]*:[^:]*:\d{12}'''
+tags        = ["aws"]
+
+[[rules]]
+id          = "slack-token-prefix"
+description = "Slack token prefix"
+regex       = '''xox[bcdp]-'''
+tags        = ["slack"]
+
+[[rules]]
+id          = "internal-hostname"
+description = "Internal DNS suffix"
+regex       = '''\.internal\b'''
+tags        = ["host"]

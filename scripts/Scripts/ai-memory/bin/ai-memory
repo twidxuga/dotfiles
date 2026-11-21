@@ -1,0 +1,979 @@
+#!/usr/bin/env bash
+# ai-memory: tiered memory routing, advisory guard, lint and leak scan.
+# Portable: macOS bash 3.2 + BSD tools and Linux bash 5 + GNU tools. Needs jq (git >= 2.31).
+# Never prints matched secret or term text: findings are `file:line rule` only.
+# Exit codes: 0 ok, 1 finding, 2 usage or block (guard: finding -> 2, internal error -> 0).
+# shellcheck disable=SC2088,SC2254  # literal ~ forms and deliberate glob case patterns
+set -u
+
+CLAUDE_HOME=${CLAUDE_HOME:-$HOME/.claude}
+AIP=${AI_MEMORY_CONFIG:-$HOME/.config/ai-private}
+PERSONAL=${AI_MEMORY_PERSONAL:-$HOME/Documents/QuickAccess/kb/ai-agents}
+DOTFILES=${AI_MEMORY_DOTFILES:-$HOME/.dotfiles}
+SELF_DIR=$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)
+MARKER='ai-memory: personal'
+TMP=
+LOCK_HELD=0
+
+warn() { echo "ai-memory: $*" >&2; }
+usage() {
+  cat >&2 <<'EOF'
+usage: ai-memory <command> [args]
+  orgs | classify <dir-or-slug> | relslug <slug> | terms [--plain|--regex]
+  check FILE... | link [--dry-run] [--quiet] [--cwd DIR | --cwd-from-stdin]
+  guard | lint [--quiet] | session-start
+  scan [--staged|--range A..B|--push-stdin|--all|--history] [--repo DIR]
+  settings absorb [--public KEY] | settings render
+EOF
+  exit 2
+}
+
+cleanup() {
+  [ "$LOCK_HELD" = 1 ] && rm -rf "$CLAUDE_HOME/.ai-memory.lock"
+  [ -n "$TMP" ] && rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+# ------------------------------------------------------------------ helpers
+lc() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+cap() { local f; f=$(printf '%s' "${1%"${1#?}"}" | tr 'a-z' 'A-Z'); printf '%s%s' "$f" "${1#?}"; }
+enc() { printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g'; }
+esc_ere() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
+expand() { case $1 in '~') printf '%s' "$HOME";; '~/'*) printf '%s/%s' "$HOME" "${1#\~/}";; *) printf '%s' "$1";; esac; }
+short() { case $1 in "$HOME"/*) printf '~/%s' "${1#"$HOME"/}";; *) printf '%s' "$1";; esac; }
+
+# canonical path: resolves symlinks in the nearest existing ancestor and in the final component
+canon() {
+  local p rest='' d b t n=0
+  p=$(expand "$1")
+  case $p in /*) ;; *) p=$PWD/$p;; esac
+  while [ -L "$p" ] && [ "$n" -lt 20 ]; do
+    t=$(readlink "$p")
+    case $t in /*) p=$t;; *) p=$(dirname "$p")/$t;; esac
+    n=$((n+1))
+  done
+  p=${p%/}
+  d=$p
+  while [ -n "$d" ] && [ ! -d "$d" ]; do
+    b=${d##*/}; rest=/$b$rest; d=${d%/*}
+  done
+  [ -n "$d" ] || d=/
+  d=$(cd -P "$d" 2>/dev/null && pwd -P) || d=$(dirname "$p")
+  printf '%s%s\n' "${d%/}" "$rest"
+}
+
+under() { case $1 in "$2"|"$2"/*) return 0;; esac; return 1; }
+
+ncount() { printf '%s\n' "$1" | grep -c . ; }
+
+# ------------------------------------------------------------------ orgs
+HOMEC=
+load_orgs() {
+  : >"$TMP/orgs.tsv"; : >"$TMP/globs.tsv"
+  HOMEC=$(canon "$HOME")
+  local f=$AIP/orgs name store i=0 parent pl line g
+  [ -r "$f" ] || return 0
+  while read -r name store || [ -n "$name" ]; do
+    case $name in ''|'#'*) continue;; esac
+    [ -n "$store" ] || continue
+    store=$(expand "$store"); store=${store%/}
+    [ -d "$store" ] || continue
+    i=$((i+1))
+    printf '%s\t%s\t%s\n' "$i" "$name" "$store" >>"$TMP/orgs.tsv"
+    parent=$(dirname "$store")
+    add_glob "$name" "$parent"
+    add_glob "$name" "$(dirname "$(canon "$store")")"
+    pl=$store/paths.list
+    if [ -r "$pl" ]; then
+      while read -r line || [ -n "$line" ]; do
+        case $line in ''|'#'*) continue;; esac
+        g=$(expand "$line"); g=${g%/}
+        add_glob "$name" "$g"
+        case $g in "$HOME"/*) add_glob "$name" "$HOMEC/${g#"$HOME"/}";; esac
+      done <"$pl"
+    fi
+  done <"$f"
+}
+
+# globs.tsv: name <tab> kind (h = home-relative, a = absolute) <tab> glob
+add_glob() {
+  local name=$1 g=$2
+  case $g in
+    "$HOME"/*) printf '%s\th\t/%s\n' "$name" "${g#"$HOME"/}" >>"$TMP/globs.tsv";;
+    "$HOMEC"/*) printf '%s\th\t/%s\n' "$name" "${g#"$HOMEC"/}" >>"$TMP/globs.tsv";;
+    *) printf '%s\ta\t%s\n' "$name" "$g" >>"$TMP/globs.tsv";;
+  esac
+}
+
+org_store() { awk -F'\t' -v n="$1" '$2==n{print $3; exit}' "$TMP/orgs.tsv"; }
+
+relslug() {
+  local s=$1 h r rest
+  for h in "$(enc "$HOME")" "$(enc "$HOMEC")"; do
+    if [ "$s" = "$h" ]; then printf '%s\n' -home; return 0; fi
+    case $s in "$h"-*) printf '%s\n' "${s#"$h"-}"; return 0;; esac
+  done
+  case $s in
+    -Users-*|-home-*)
+      r=${s#-Users-}; [ "$r" = "$s" ] && r=${s#-home-}
+      case $r in
+        *-*) rest=${r#*-}; printf '%s\n' "$rest";;
+        *) printf '%s\n' -home;;
+      esac
+      return 0;;
+  esac
+  return 1
+}
+
+classify_dir() {
+  local d dc name kind g
+  d=$(expand "$1"); case $d in /*) ;; *) d=$PWD/$d;; esac
+  dc=$(canon "$d")
+  while IFS=$'\t' read -r name kind g; do
+    local gg=$g gh
+    if [ "$kind" = h ]; then
+      for gh in "$HOME$g" "$HOMEC$g"; do
+        case $d in $gh|$gh/*) printf '%s\n' "$name"; return 0;; esac
+        case $dc in $gh|$gh/*) printf '%s\n' "$name"; return 0;; esac
+      done
+    else
+      case $d in $gg|$gg/*) printf '%s\n' "$name"; return 0;; esac
+      case $dc in $gg|$gg/*) printf '%s\n' "$name"; return 0;; esac
+    fi
+  done <"$TMP/globs.tsv"
+  printf 'personal\n'
+}
+
+# classification of a slug works on encoded forms only; slugs are never decoded
+classify_slug() {
+  local s=$1 rel name kind g pre sp
+  if ! rel=$(relslug "$s"); then printf 'unknown\n'; return 1; fi
+  while IFS=$'\t' read -r name kind g; do
+    [ "$kind" = h ] && sp=$rel || sp=$s
+    case $g in
+      *[\*\?\[]*)
+        pre=${g%%[\*\?\[]*}
+        pre=$(enc "$pre")
+        [ "$kind" = h ] && pre=${pre#-}
+        case $sp in "$pre"*) printf '%s\n' "$name"; return 0;; esac;;
+      *)
+        pre=$(enc "$g")
+        [ "$kind" = h ] && pre=${pre#-}
+        if [ "$sp" = "$pre" ]; then printf '%s\n' "$name"; return 0; fi
+        case $sp in "$pre"-*) printf '%s\n' "$name"; return 0;; esac;;
+    esac
+  done <"$TMP/globs.tsv"
+  printf 'personal\n'
+}
+
+# ------------------------------------------------------------------ terms and rules
+# rules.tsv: id <tab> org <tab> flag (i|s) <tab> ERE
+add_rule() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >>"$TMP/rules.tsv"; }
+word_ere() { printf '(^|[^A-Za-z0-9_])%s([^A-Za-z0-9_]|$)' "$(esc_ere "$1")"; }
+
+# reads a term file: skips blanks and comments, strips CR
+term_lines() { [ -r "$1" ] && tr -d '\r' <"$1" | sed -e '/^[[:space:]]*$/d' -e '/^[[:space:]]*#/d'; return 0; }
+
+add_literals() { # org, lines on stdin
+  local org=$1 line fl t
+  while IFS= read -r line || [ -n "$line" ]; do
+    fl=s; t=$line
+    case $line in 'i:'*) fl=i; t=${line#i:};; esac
+    [ -n "$t" ] || continue
+    NT=$((NT+1)); add_rule "term#$NT" "$org" "$fl" "$(word_ere "$t")"
+  done
+}
+
+build_rules() {
+  : >"$TMP/rules.tsv"
+  NN=0 NJ=0 NT=0 ND=0 NR=0
+  local idx name store line cn ln
+  while IFS=$'\t' read -r idx name store; do
+    cn=$(cap "$name"); NN=$((NN+1))
+    add_rule "name#$NN" "$name" s "$(word_ere "$cn")"
+    ln=$(esc_ere "$(lc "$name")"); NJ=$((NJ+1))
+    add_rule "joined#$NJ" "$name" i "[-_./~]${ln}|${ln}[-_./~]"
+    term_lines "$store/terms/PRIVATE-TERMS.txt" | add_literals "$name"
+    term_lines "$store/terms/domains.txt" >"$TMP/dom.$idx"
+    while IFS= read -r line || [ -n "$line" ]; do
+      ND=$((ND+1)); add_rule "domain#$ND" "$name" i "$(esc_ere "$line")"
+    done <"$TMP/dom.$idx"
+    term_lines "$store/terms/SENSITIVITY-REGEX.txt" >"$TMP/rx.$idx"
+    while IFS= read -r line || [ -n "$line" ]; do
+      NR=$((NR+1)); add_rule "regex#$NR" "$name" s "$line"
+    done <"$TMP/rx.$idx"
+  done <"$TMP/orgs.tsv"
+  # CI machines carry no orgs: LEAK_TERMS (literals, `i:` prefix) and LEAK_REGEXES come from the environment
+  if [ -n "${LEAK_TERMS:-}" ]; then printf '%s\n' "$LEAK_TERMS" | tr -d '\r' | sed '/^[[:space:]]*$/d' | add_literals -; fi
+  if [ -n "${LEAK_REGEXES:-}" ]; then
+    printf '%s\n' "$LEAK_REGEXES" | sed '/^[[:space:]]*$/d' >"$TMP/rx.env"
+    while IFS= read -r line || [ -n "$line" ]; do NR=$((NR+1)); add_rule "regex#$NR" - s "$line"; done <"$TMP/rx.env"
+  fi
+  return 0
+}
+
+# match_list LISTFILE: files named one per line; prints `file:line<TAB>org<TAB>rule`
+match_list() {
+  local id org fl re gf
+  [ -s "$1" ] || return 0
+  while IFS=$'\t' read -r id org fl re; do
+    gf=-HnIE; [ "$fl" = i ] && gf=-HnIEi
+    tr '\n' '\0' <"$1" | xargs -0 grep "$gf" -e "$re" -- 2>/dev/null | cut -d: -f1,2 |
+      while IFS= read -r hit; do printf '%s\t%s\t%s\n' "$hit" "$org" "$id"; done
+  done <"$TMP/rules.tsv"
+}
+
+match_file() { printf '%s\n' "$1" >"$TMP/one.list"; match_list "$TMP/one.list"; }
+
+# ------------------------------------------------------------------ small commands
+cmd_orgs() { awk -F'\t' '{printf "%s\t%s\n",$2,$3}' "$TMP/orgs.tsv"; }
+
+cmd_classify() {
+  [ $# -eq 1 ] || usage
+  local a=$1 out rc
+  case $a in
+    -*) out=$(classify_slug "$a"); rc=$?;;
+    *) out=$(classify_dir "$a"); rc=$?;;
+  esac
+  printf '%s\n' "$out"
+  return $rc
+}
+
+cmd_relslug() { [ $# -eq 1 ] || usage; relslug "$1"; }
+
+cmd_terms() {
+  local mode=${1:---plain} idx name store
+  case $mode in
+    --plain)
+      while IFS=$'\t' read -r idx name store; do
+        cap "$name"; echo
+        term_lines "$store/terms/PRIVATE-TERMS.txt"
+        term_lines "$store/terms/domains.txt" | sed 's/^/i:/'
+      done <"$TMP/orgs.tsv" | awk '!s[$0]++';;
+    --regex)
+      while IFS=$'\t' read -r idx name store; do
+        term_lines "$store/terms/SENSITIVITY-REGEX.txt"
+      done <"$TMP/orgs.tsv" | awk '!s[$0]++';;
+    *) usage;;
+  esac
+}
+
+cmd_check() {
+  [ $# -ge 1 ] || usage
+  local f hits
+  : >"$TMP/check.list"
+  for f in "$@"; do [ -f "$f" ] && printf '%s\n' "$f" >>"$TMP/check.list"; done
+  hits=$(match_list "$TMP/check.list" | awk -F'\t' '{print $1" "$3}' | sort -t: -k1,1 -k2,2n -u)
+  [ -z "$hits" ] && return 0
+  printf '%s\n' "$hits"
+  return 1
+}
+
+# ------------------------------------------------------------------ lock
+lock_acquire() {
+  local l=$CLAUDE_HOME/.ai-memory.lock pid
+  mkdir -p "$CLAUDE_HOME" 2>/dev/null
+  if mkdir "$l" 2>/dev/null; then echo $$ >"$l/pid"; LOCK_HELD=1; return 0; fi
+  pid=$(cat "$l/pid" 2>/dev/null)
+  if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+    rm -rf "$l"
+    if mkdir "$l" 2>/dev/null; then echo $$ >"$l/pid"; LOCK_HELD=1; return 0; fi
+  fi
+  return 1
+}
+lock_release() { [ "$LOCK_HELD" = 1 ] && rm -rf "$CLAUDE_HOME/.ai-memory.lock"; LOCK_HELD=0; return 0; }
+
+# ------------------------------------------------------------------ link
+QUIET=0 DRY=0
+say() { [ "$QUIET" = 1 ] || printf '%s\n' "$*"; }
+
+host_tag() { hostname -s 2>/dev/null || uname -n; }
+
+place_file() { # src dstdir name : move, drop identical, or keep as <stem>.from-<host>-<date>
+  local src=$1 dst=$2 n=$3 d stem ext alt i=0
+  d=$dst/$n
+  mkdir -p "$dst"
+  if [ ! -e "$d" ] && [ ! -L "$d" ]; then mv "$src" "$d"; return 0; fi
+  if cmp -s "$src" "$d"; then rm -f "$src"; return 0; fi
+  case $n in *.*) stem=${n%.*}; ext=.${n##*.};; *) stem=$n; ext=;; esac
+  alt=$dst/$stem.from-$(host_tag)-$(date +%Y-%m-%d)$ext
+  while [ -e "$alt" ]; do
+    if cmp -s "$src" "$alt"; then rm -f "$src"; return 0; fi
+    i=$((i+1)); alt=$dst/$stem.from-$(host_tag)-$(date +%Y-%m-%d)-$i$ext
+  done
+  mv "$src" "$alt"
+}
+
+topic_row() { # store name
+  local store=$1 n=$2 f=$1/CLAUDE.md
+  [ -f "$f" ] || printf '# Org instructions\n\n## KB topics\n\n| Topic | File | Notes |\n|---|---|---|\n' >"$f"
+  grep -qF "kb/$n" "$f" && return 0
+  printf '| %s | kb/%s | diverted from personal memory |\n' "${n%.md}" "$n" >>"$f"
+}
+
+divert_file() { # src org name
+  local store; store=$(org_store "$2")
+  mkdir -p "$store/kb"
+  place_file "$1" "$store/kb" "$3"
+  topic_row "$store" "$3"
+  say "diverted $3 -> $(short "$store")/kb/$3"
+}
+
+split_index() { # src org dstdir : org-term lines of a MEMORY.md go to the org kb, the rest merges
+  local src=$1 org=$2 dst=$3 store hits clean div
+  store=$(org_store "$org")
+  printf '%s\n' "$src" >"$TMP/si.list"
+  hits=$(match_list "$TMP/si.list" | cut -f1 | cut -d: -f2 | sort -un | tr '\n' ',')
+  clean=$TMP/si.clean div=$TMP/si.div
+  : >"$clean"; : >"$div"
+  awk -v hits=",$hits" -v c="$clean" -v d="$div" '{ if (index(hits, "," NR ",")) print > d; else print > c }' "$src"
+  if [ -s "$div" ]; then
+    mkdir -p "$store/kb"
+    touch "$store/kb/memory-index.md"
+    while IFS= read -r line || [ -n "$line" ]; do
+      grep -qxF -- "$line" "$store/kb/memory-index.md" || printf '%s\n' "$line" >>"$store/kb/memory-index.md"
+    done <"$div"
+    topic_row "$store" memory-index.md
+    say "diverted $(wc -l <"$div" | tr -d ' ') MEMORY.md line(s) -> $(short "$store")/kb/memory-index.md"
+  fi
+  if [ -s "$clean" ]; then place_file "$clean" "$dst" MEMORY.md; fi
+  rm -f "$src"
+}
+
+merge_dir() { # src dst personal(0|1)
+  local src=$1 dst=$2 personal=$3 e n hits org
+  mkdir -p "$dst"
+  for e in "$src"/*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    n=${e##*/}
+    if [ -d "$e" ] && [ ! -L "$e" ]; then
+      merge_dir "$e" "$dst/$n" "$personal"; rmdir "$e" 2>/dev/null; continue
+    fi
+    org=
+    if [ "$personal" = 1 ] && [ -f "$e" ]; then
+      printf '%s\n' "$e" >"$TMP/m.list"
+      hits=$(match_list "$TMP/m.list" | head -1)
+      [ -n "$hits" ] && org=$(printf '%s' "$hits" | cut -f2)
+      [ -n "$org" ] && [ -z "$(org_store "$org")" ] && org=
+    fi
+    if [ -n "$org" ]; then
+      if [ "$n" = MEMORY.md ]; then split_index "$e" "$org" "$dst"; else divert_file "$e" "$org" "$n"; fi
+    else
+      place_file "$e" "$dst" "$n"
+    fi
+  done
+}
+
+link_one() { # slug
+  local slug=$1 cls rel root tgt m cur tc left
+  if ! cls=$(classify_slug "$slug"); then say "unknown: $slug is outside every known home, left untouched"; return 0; fi
+  rel=$(relslug "$slug")
+  if [ "$cls" = personal ]; then root=$PERSONAL; else root=$(org_store "$cls"); fi
+  if [ ! -d "$root" ]; then say "store missing for $slug: $(short "$root")"; return 0; fi
+  tgt=$root/memory/$rel
+  m=$CLAUDE_HOME/projects/$slug/memory
+  if [ -L "$m" ]; then
+    cur=$(canon "$m"); tc=$(canon "$tgt")
+    [ "$cur" = "$tc" ] && return 0
+    say "wrong-link: $slug points elsewhere (expected $(short "$tgt")), left untouched"
+    return 0
+  fi
+  if [ ! -e "$m" ]; then
+    if [ "$DRY" = 1 ]; then say "would link $slug -> $(short "$tgt")"; return 0; fi
+    mkdir -p "$tgt" "$CLAUDE_HOME/projects/$slug" && ln -sfn "$tgt" "$m" && say "linked $slug -> $(short "$tgt")"
+    return 0
+  fi
+  [ -d "$m" ] || { say "$slug: memory is not a directory, left untouched"; return 0; }
+  if [ "$DRY" = 1 ]; then
+    say "would merge $(find "$m" -type f | wc -l | tr -d ' ') file(s) of $slug into $(short "$tgt") and link"; return 0
+  fi
+  if [ "$cls" = personal ]; then merge_dir "$m" "$tgt" 1; else merge_dir "$m" "$tgt" 0; fi
+  left=$(ls -A "$m" 2>/dev/null)
+  if [ -n "$left" ]; then
+    say "$slug: $(ncount "$left") dotfile entr(ies) remain, memory dir not linked"
+    return 0
+  fi
+  rmdir "$m" && ln -sfn "$tgt" "$m" && say "linked $slug -> $(short "$tgt") (merged)"
+}
+
+repo_root() {
+  local cwd=$1 gc
+  [ -d "$cwd" ] || return 1
+  cwd=$(cd -P "$cwd" && pwd -P)
+  if gc=$(git -C "$cwd" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+    case $gc in */.git) [ -d "${gc%/.git}" ] && { printf '%s\n' "${gc%/.git}"; return 0; };; esac
+  fi
+  printf '%s\n' "$cwd"
+}
+
+do_link() { # cwd (may be empty)
+  local cwd=$1 m slug root list=$TMP/slugs.list
+  : >"$list"
+  for m in "$CLAUDE_HOME"/projects/*/memory; do
+    [ -e "$m" ] || [ -L "$m" ] || continue
+    basename "$(dirname "$m")" >>"$list"
+  done
+  if [ -n "$cwd" ] && root=$(repo_root "$cwd"); then
+    slug=$(enc "$(canon "$root")")
+    grep -qxF -- "$slug" "$list" || printf '%s\n' "$slug" >>"$list"
+  fi
+  [ -s "$list" ] || return 0
+  if [ "$DRY" = 0 ] && ! lock_acquire; then return 0; fi
+  while IFS= read -r slug; do link_one "$slug"; done <"$list"
+  lock_release
+  return 0
+}
+
+cmd_link() {
+  local cwd='' from_stdin=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --dry-run) DRY=1;;
+      --quiet) QUIET=1;;
+      --cwd) [ $# -ge 2 ] || usage; cwd=$2; shift;;
+      --cwd-from-stdin) from_stdin=1;;
+      *) usage;;
+    esac
+    shift
+  done
+  if [ "$from_stdin" = 1 ]; then
+    cwd=$(cat | jq -r '.cwd // empty' 2>/dev/null) || cwd=
+  fi
+  do_link "$cwd"
+}
+
+# ------------------------------------------------------------------ guard
+guard_block_org() { # org rule cwd
+  local org=$1 rule=$2 cwd=$3 store rel slug
+  store=$(org_store "$org")
+  [ -n "$store" ] || store='<org store>'
+  slug=$(enc "$(canon "${cwd:-$PWD}")")
+  rel=$(relslug "$slug") || rel='<project>'
+  echo "ai-memory: this looks like $org content (matched rule $rule). Org facts go in $store/kb/<topic>.md (add a row to the topic table in $store/CLAUDE.md), or $store/memory/$rel/ in that org's project. If it is not org content, add the line \"$MARKER\"." >&2
+  exit 2
+}
+
+guard_root_variants() { # dir -> raw, canonical, ~ and $HOME forms (one per line)
+  local d=$1 c rel
+  c=$(canon "$d")
+  printf '%s\n%s\n' "$d" "$c"
+  for p in "$d" "$c"; do
+    case $p in "$HOME"/*|"$HOMEC"/*)
+      rel=${p#"$HOME"/}; [ "$rel" = "$p" ] && rel=${p#"$HOMEC"/}
+      printf '~/%s\n$HOME/%s\n${HOME}/%s\n' "$rel" "$rel" "$rel";;
+    esac
+  done
+}
+
+cmd_guard() {
+  command -v jq >/dev/null 2>&1 || { warn "guard: jq missing, allowing"; return 0; }
+  local in path cmd cwd p pc base hits org rule
+  in=$(cat) || return 0
+  if ! printf '%s' "$in" | jq -e . >/dev/null 2>&1; then warn "guard: malformed hook input, allowing"; return 0; fi
+  path=$(printf '%s' "$in" | jq -r '(.tool_input // .) | (.file_path // .notebook_path // "") | strings' 2>/dev/null)
+  cmd=$(printf '%s' "$in" | jq -r '(.tool_input // .) | (.command // "") | strings' 2>/dev/null)
+  cwd=$(printf '%s' "$in" | jq -r '.cwd // "" | strings' 2>/dev/null)
+  printf '%s' "$in" | jq -r '(.tool_input // .) | [.content?, .new_string?, (.edits? // [] | if type=="array" then .[] | .new_string? else empty end), .new_source?] | map(select(type=="string")) | .[]' >"$TMP/content" 2>/dev/null || : >"$TMP/content"
+
+  if [ -n "$path" ]; then
+    p=$(expand "$path"); case $p in /*) ;; *) p=${cwd:-$PWD}/$p;; esac
+    pc=$(canon "$p")
+    guarded_path "$p" "$pc" || return 0
+    base=${p##*/}
+    case $base in *"conflicted copy"*)
+      echo "ai-memory: refusing to write a Dropbox conflicted copy ($base). Merge it into the original file instead." >&2
+      exit 2;;
+    esac
+    # org terms in the path itself
+    printf '%s\n%s\n' "$p" "$pc" >"$TMP/path.txt"
+    hits=$(match_file "$TMP/path.txt" | head -1)
+    if [ -n "$hits" ]; then
+      org=$(printf '%s' "$hits" | cut -f2); rule=$(printf '%s' "$hits" | cut -f3)
+      guard_block_org "$org" "$rule" "$cwd"
+    fi
+    grep -qF -- "$MARKER" "$TMP/content" && return 0
+    hits=$(match_file "$TMP/content" | head -1)
+    if [ -n "$hits" ]; then
+      org=$(printf '%s' "$hits" | cut -f2); rule=$(printf '%s' "$hits" | cut -f3)
+      guard_block_org "$org" "$rule" "$cwd"
+    fi
+    return 0
+  fi
+
+  if [ -n "$cmd" ]; then
+    printf '%s\n' "$cmd" >"$TMP/cmd.txt"
+    # does the command write? drop harmless redirections first
+    if ! sed -e 's/[0-9&]*>&[0-9-]*//g' -e 's#[0-9&]*>>*[[:space:]]*/dev/null##g' "$TMP/cmd.txt" |
+         grep -Eq '>|(^|[^A-Za-z0-9_])(tee|cp|mv|dd)([^A-Za-z0-9_]|$)|sed[[:space:]]+-[A-Za-z]*i|--in-place'; then
+      return 0
+    fi
+    guarded_command || return 0
+    grep -qF -- "$MARKER" "$TMP/cmd.txt" && return 0
+    hits=$(match_file "$TMP/cmd.txt" | head -1)
+    if [ -n "$hits" ]; then
+      org=$(printf '%s' "$hits" | cut -f2); rule=$(printf '%s' "$hits" | cut -f3)
+      guard_block_org "$org" "$rule" "$cwd"
+    fi
+  fi
+  return 0
+}
+
+# is the (raw, canonical) path under a guarded root?
+guarded_path() {
+  local p=$1 pc=$2 root rc ch
+  for root in "$PERSONAL" "$DOTFILES"; do
+    rc=$(canon "$root")
+    under "$pc" "$rc" && return 0
+    under "$p" "$root" && return 0
+  done
+  ch=$(canon "$CLAUDE_HOME")
+  # a projects/*/memory path that is still itself (not resolved into a store) is unlinked
+  case $pc in "$ch"/projects/*/memory|"$ch"/projects/*/memory/*) return 0;; esac
+  return 1
+}
+
+# does the Bash command text mention a guarded location?
+guarded_command() {
+  local root v s slug
+  for root in "$PERSONAL" "$DOTFILES"; do
+    guard_root_variants "$root" | while IFS= read -r v; do
+      grep -qF -- "$v" "$TMP/cmd.txt" && echo y
+    done | grep -q y && return 0
+  done
+  grep -o 'projects/[^/ "'"'"']*/memory' "$TMP/cmd.txt" | sort -u | while IFS= read -r s; do
+    slug=${s#projects/}; slug=${slug%/memory}
+    # linked into an org store: not guarded; anything else is
+    if [ -L "$CLAUDE_HOME/projects/$slug/memory" ]; then
+      local t; t=$(canon "$CLAUDE_HOME/projects/$slug/memory")
+      local o=0 st
+      while IFS=$'\t' read -r _ _ st; do under "$t" "$(canon "$st")" && o=1; done <"$TMP/orgs.tsv"
+      [ "$o" = 1 ] && continue
+    fi
+    echo y
+  done | grep -q y && return 0
+  return 1
+}
+
+# ------------------------------------------------------------------ lint
+FINDINGS=0
+finding() { FINDINGS=$((FINDINGS+1)); printf '%s\n' "$*"; }
+
+list_tree_files() { # dir -> absolute file paths, one per line
+  local d=$1 top
+  [ -d "$d" ] || return 0
+  if top=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) && [ "$(canon "$top")" = "$(canon "$d")" ]; then
+    git -C "$d" ls-files -co --exclude-standard 2>/dev/null | while IFS= read -r f; do [ -f "$d/$f" ] && [ ! -L "$d/$f" ] && printf '%s/%s\n' "$d" "$f"; done
+  else
+    find "$d" -type f -not -path '*/.git/*' -size -1024k 2>/dev/null
+  fi
+  return 0
+}
+
+lint_terms_in() { # dir, honour_marker(0|1): marker files are listed as notes, and skipped when honoured
+  local d=$1 honour=$2 f hit
+  list_tree_files "$d" >"$TMP/lint.files"
+  : >"$TMP/lint.scan"
+  while IFS= read -r f; do
+    if grep -qIF -- "$MARKER" "$f" 2>/dev/null; then
+      printf 'note marker %s\n' "$(short "$f")" >>"$TMP/lint.notes"
+      [ "$honour" = 1 ] && continue
+    fi
+    printf '%s\n' "$f" >>"$TMP/lint.scan"
+  done <"$TMP/lint.files"
+  match_list "$TMP/lint.scan" | awk -F'\t' '{print $1" "$3}' | sort -u >"$TMP/lint.hits"
+  while IFS= read -r hit; do
+    finding "term-hit $(short "${hit%%:[0-9]* *}"):${hit#*:} "
+  done <"$TMP/lint.hits"
+}
+
+index_check() { # memory dir
+  local d=$1 l links f b
+  ls "$d"/*.md >/dev/null 2>&1 || return 0
+  if [ ! -f "$d/MEMORY.md" ]; then finding "index-absent $(short "$d")"; return 0; fi
+  links=$(grep -o ']([^)]*)' "$d/MEMORY.md" | sed -e 's/^](//' -e 's/)$//' -e 's/#.*$//')
+  while IFS= read -r l; do
+    case $l in ''|http*|mailto:*) continue;; esac
+    [ -e "$d/$l" ] || finding "index-dangling $(short "$d/MEMORY.md") $l"
+  done <<EOF
+$links
+EOF
+  for f in "$d"/*.md; do
+    b=${f##*/}; [ "$b" = MEMORY.md ] && continue
+    grep -qF -- "($b" "$d/MEMORY.md" || finding "index-missing $(short "$f")"
+  done
+}
+
+do_lint() { # prints findings; returns count via FINDINGS
+  local name idx store d m slug cls rel root tgt l t abs f sub live rend cf
+  : >"$TMP/lint.notes"
+  FINDINGS=0
+  # org terms in personal store and the dotfiles tree
+  [ -d "$PERSONAL" ] && lint_terms_in "$PERSONAL" 1
+  [ -d "$DOTFILES" ] && lint_terms_in "$DOTFILES" 0
+  # conflicted copies
+  for d in "$PERSONAL" "$DOTFILES" "$CLAUDE_HOME/projects"; do
+    [ -d "$d" ] || continue
+    find "$d" -name '*conflicted copy*' -not -path '*/.git/*' 2>/dev/null | while IFS= read -r cf; do printf 'conflicted-copy %s\n' "$(short "$cf")"; done
+  done >"$TMP/lint.cc"
+  while IFS= read -r l; do finding "$l"; done <"$TMP/lint.cc"
+  while IFS=$'\t' read -r idx name store; do
+    [ -d "$store" ] || continue
+    find "$store" -name '*conflicted copy*' -not -path '*/.git/*' 2>/dev/null | while IFS= read -r cf; do printf 'conflicted-copy %s\n' "$(short "$cf")"; done >"$TMP/lint.cc"
+    while IFS= read -r l; do finding "$l"; done <"$TMP/lint.cc"
+  done <"$TMP/orgs.tsv"
+  # MEMORY.md indexes
+  for d in "$PERSONAL"/memory/*/; do [ -d "$d" ] && index_check "${d%/}"; done
+  while IFS=$'\t' read -r idx name store; do
+    for d in "$store"/memory/*/; do [ -d "$d" ] && index_check "${d%/}"; done
+  done <"$TMP/orgs.tsv"
+  # unlinked or wrongly linked memory dirs
+  for m in "$CLAUDE_HOME"/projects/*/memory; do
+    [ -e "$m" ] || [ -L "$m" ] || continue
+    slug=$(basename "$(dirname "$m")")
+    cls=$(classify_slug "$slug") || continue
+    if [ "$cls" = personal ]; then root=$PERSONAL; else root=$(org_store "$cls"); fi
+    [ -d "$root" ] || continue
+    rel=$(relslug "$slug"); tgt=$root/memory/$rel
+    if [ -L "$m" ]; then
+      [ "$(canon "$m")" = "$(canon "$tgt")" ] || finding "wrong-link $slug"
+    else
+      finding "unlinked $slug"
+    fi
+  done
+  # stowed paths: dangling links into the package, and files nobody owns
+  if [ -d "$CLAUDE_HOME" ]; then
+    find "$CLAUDE_HOME" -maxdepth 3 -path "$CLAUDE_HOME/projects" -prune -o -type l -print 2>/dev/null | while IFS= read -r l; do
+      [ -e "$l" ] && continue
+      t=$(readlink "$l")
+      case $t in /*) abs=$t;; *) abs=$(dirname "$l")/$t;; esac
+      case $abs in *"/${DOTFILES##*/}/"*) printf 'broken-link %s\n' "$(short "$l")";; esac
+    done >"$TMP/lint.bl"
+    while IFS= read -r l; do finding "$l"; done <"$TMP/lint.bl"
+    for sub in skills rules commands scripts; do
+      [ -d "$DOTFILES/claude/dot-claude/$sub" ] && [ -d "$CLAUDE_HOME/$sub" ] || continue
+      (cd "$CLAUDE_HOME/$sub" && find . -type f -not -path '*/.*' 2>/dev/null) | sed 's#^\./##' | while IFS= read -r f; do
+        printf 'unpublished %s\n' "$(short "$CLAUDE_HOME/$sub/$f")"
+      done >"$TMP/lint.up"
+      while IFS= read -r l; do finding "$l"; done <"$TMP/lint.up"
+    done
+  fi
+  # settings drift from the last render
+  live=$CLAUDE_HOME/settings.json rend=$AIP/settings.rendered.json
+  if [ -f "$live" ] && [ -f "$rend" ]; then
+    [ "$(jq -S . "$live" 2>/dev/null)" = "$(jq -S . "$rend" 2>/dev/null)" ] || finding "settings-drift $(short "$live") (run: ai-memory settings absorb)"
+  fi
+  # orgs lacking domains or terms (also stores that went missing)
+  if [ -r "$AIP/orgs" ]; then
+    while read -r name store || [ -n "$name" ]; do
+      case $name in ''|'#'*) continue;; esac
+      store=$(expand "$store")
+      if [ ! -d "$store" ]; then finding "org-store-missing $name"; continue; fi
+      [ -s "$store/terms/domains.txt" ] || finding "org-incomplete $name domains.txt"
+      [ -s "$store/terms/PRIVATE-TERMS.txt" ] || [ -s "$store/terms/SENSITIVITY-REGEX.txt" ] || finding "org-incomplete $name terms"
+    done <"$AIP/orgs"
+  fi
+}
+
+cmd_lint() {
+  local quiet=0
+  case ${1:-} in --quiet) quiet=1;; '') ;; *) usage;; esac
+  do_lint >"$TMP/lint.out"
+  if [ "$quiet" = 1 ]; then
+    [ "$FINDINGS" -gt 0 ] && echo "ai-memory: $FINDINGS findings, run ai-memory lint"
+  else
+    cat "$TMP/lint.out" "$TMP/lint.notes"
+  fi
+  [ "$FINDINGS" -eq 0 ]
+}
+
+cmd_session_start() {
+  local in cwd=
+  in=$(cat 2>/dev/null) || in=
+  cwd=$(printf '%s' "$in" | jq -r '.cwd // empty' 2>/dev/null) || cwd=
+  QUIET=1
+  do_link "$cwd" 2>/dev/null
+  do_lint >"$TMP/lint.out" 2>/dev/null
+  [ "${FINDINGS:-0}" -gt 0 ] && echo "ai-memory: $FINDINGS findings, run ai-memory lint"
+  return 0
+}
+
+# ------------------------------------------------------------------ scan
+G() { git -C "$REPO" "$@"; }
+rel_outside() { # linkdir target : 0 when the link points outside the repo
+  local t=$2 part depth=0 IFS=/
+  case $t in
+    /*) case $t in "$REPO"/*|"$REPO") return 1;; esac; return 0;;
+  esac
+  set -f
+  for part in $1/$t; do
+    case $part in
+      ''|.) ;;
+      ..) depth=$((depth-1)); if [ "$depth" -lt 0 ]; then set +f; return 0; fi;;
+      *) depth=$((depth+1));;
+    esac
+  done
+  set +f
+  return 1
+}
+
+snap_add() { # label path mode kind(git|file) source
+  local label=$1 path=$2 mode=$3 kind=$4 src=$5 dst tgt
+  case $mode in
+    160000) return 0;;
+    120000)
+      if [ "$kind" = git ]; then tgt=$(G cat-file blob "$src" 2>/dev/null); else tgt=$(readlink "$src"); fi
+      printf '%s\t%s\t%s\n' "$label" "$path" "$tgt" >>"$TMP/links.tsv"
+      return 0;;
+  esac
+  dst=$W/$label/$path
+  mkdir -p "$(dirname "$dst")"
+  if [ "$kind" = git ]; then G cat-file blob "$src" >"$dst" 2>/dev/null; else cp "$src" "$dst" 2>/dev/null; fi
+  return 0
+}
+
+snap_raw() { # label, raw -z diff output on stdin
+  local label=$1 hdr path
+  while IFS= read -r -d '' hdr && IFS= read -r -d '' path; do
+    set -- $hdr
+    snap_add "$label" "$path" "$2" git "$4"
+  done
+}
+
+snap_commit() {
+  local c=$1 l
+  l=$(G rev-parse --short=7 "$c" 2>/dev/null) || return 0
+  mkdir -p "$W/$l"
+  G diff-tree --root -r -m --no-commit-id --raw -z --no-renames --diff-filter=ACMR "$c" 2>/dev/null | snap_raw "$l"
+  G log -1 --format='%an%n%ae%n%cn%n%ce%n%B' "$c" >"$W/$l/@commit" 2>/dev/null
+}
+
+snap_commits() { local c; while IFS= read -r c; do [ -n "$c" ] && snap_commit "$c"; done; }
+
+snap_push() {
+  local lref lsha rref rsha commit revs n=0
+  : >"$TMP/revs.list"
+  mkdir -p "$W/_"
+  while read -r lref lsha rref rsha || [ -n "$lref" ]; do
+    case $lsha in ''|*[!0]*) ;; *) continue;; esac     # deletion: nothing to scan
+    [ -n "$lsha" ] || continue
+    printf '%s\n%s\n' "$lref" "$rref" >>"$W/_/@refs"
+    if [ "$(G cat-file -t "$lsha" 2>/dev/null)" = tag ]; then
+      n=$((n+1)); G cat-file -p "$lsha" >"$W/_/@tag-$n" 2>/dev/null
+    fi
+    commit=$(G rev-parse -q --verify "$lsha^{commit}" 2>/dev/null) || continue
+    case $rsha in ''|*[!0]*) zero=0;; *) zero=1;; esac
+    if [ "$zero" = 0 ] && G cat-file -e "$rsha^{commit}" 2>/dev/null; then
+      G rev-list "$rsha..$commit" >>"$TMP/revs.list" 2>/dev/null
+    else
+      G rev-list "$commit" --not --remotes >>"$TMP/revs.list" 2>/dev/null
+    fi
+  done
+  sort -u "$TMP/revs.list" | snap_commits
+}
+
+show_loc() { # path under $W -> "path" or "sha:path"
+  local r=${1#"$W"/}
+  case $r in _/*) printf '%s' "${r#_/}";; */*) printf '%s:%s' "${r%%/*}" "${r#*/}";; *) printf '%s' "$r";; esac
+}
+
+scan_tree() {
+  local f ln rule hit label path tgt dirp cfg
+  : >"$TMP/findings"
+  find "$W" -type f >"$TMP/scan.files"
+  # literal terms and regexes on content: `W/path:line<TAB>org<TAB>rule`
+  match_list "$TMP/scan.files" | while IFS=$'\t' read -r hit _ rule; do
+    printf '%s:%s %s\n' "$(show_loc "${hit%:*}")" "${hit##*:}" "$rule"
+  done >>"$TMP/findings"
+  # and on file names
+  match_names_to_findings
+  # outbound symlinks
+  while IFS=$'\t' read -r label path tgt; do
+    dirp=$(dirname "$path")
+    if rel_outside "$dirp" "$tgt"; then
+      if [ "$label" = _ ]; then printf '%s:1 symlink-outside\n' "$path"; else printf '%s:%s:1 symlink-outside\n' "$label" "$path"; fi
+    fi
+  done <"$TMP/links.tsv" >>"$TMP/findings"
+  # secrets
+  if command -v gitleaks >/dev/null 2>&1; then
+    cfg=$SELF_DIR/gitleaks.toml
+    if [ -f "$cfg" ]; then
+      gitleaks dir "$W" -c "$cfg" --no-banner --redact --exit-code 0 -f json -r "$TMP/gl.json" -l error >/dev/null 2>"$TMP/gl.err" || warn "gitleaks failed (secret scan incomplete)"
+    else
+      warn "gitleaks.toml not found, using gitleaks defaults"
+      gitleaks dir "$W" --no-banner --redact --exit-code 0 -f json -r "$TMP/gl.json" -l error >/dev/null 2>"$TMP/gl.err" || warn "gitleaks failed (secret scan incomplete)"
+    fi
+    if [ -s "$TMP/gl.json" ]; then
+      jq -r '.[]? | "\(.File)\t\(.StartLine)\t\(.RuleID)"' "$TMP/gl.json" 2>/dev/null | while IFS=$'\t' read -r f ln rule; do
+        printf '%s:%s gitleaks/%s\n' "$(show_loc "$f")" "$ln" "$rule"
+      done >>"$TMP/findings"
+    fi
+  else
+    warn "gitleaks not installed: secret scan skipped"
+  fi
+  sort -u "$TMP/findings" >"$TMP/findings.sorted"
+  [ -s "$TMP/findings.sorted" ] || return 0
+  cat "$TMP/findings.sorted"
+  return 1
+}
+
+# file-name matches: run the rules over the list of relative paths, map lines back to paths
+match_names_to_findings() {
+  local hit ln rule p
+  sed "s#^$W/##" "$TMP/scan.files" >"$TMP/names.txt"
+  match_list_one "$TMP/names.txt" | while IFS=$'\t' read -r ln rule; do
+    p=$(sed -n "${ln}p" "$TMP/names.txt")
+    printf '%s:0 %s\n' "$(show_loc "$W/$p")" "$rule"
+  done >>"$TMP/findings"
+}
+
+# like match_list, but for one text file whose line numbers matter: prints `line<TAB>rule`
+match_list_one() {
+  local id org fl re gf
+  while IFS=$'\t' read -r id org fl re; do
+    gf=-nIE; [ "$fl" = i ] && gf=-nIEi
+    grep "$gf" -e "$re" -- "$1" 2>/dev/null | cut -d: -f1 | while IFS= read -r ln; do printf '%s\t%s\n' "$ln" "$id"; done
+  done <"$TMP/rules.tsv"
+}
+
+cmd_scan() {
+  local mode=staged range='' REPO=$PWD revs
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --staged) mode=staged;;
+      --all) mode=all;;
+      --history) mode=history;;
+      --push-stdin) mode=push;;
+      --range) [ $# -ge 2 ] || usage; mode=range; range=$2; shift;;
+      --repo) [ $# -ge 2 ] || usage; REPO=$2; shift;;
+      *) usage;;
+    esac
+    shift
+  done
+  REPO=$(cd -P "$REPO" 2>/dev/null && pwd -P) || { warn "scan: bad --repo"; return 2; }
+  git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || { warn "scan: $REPO is not a git repository"; return 2; }
+  W=$TMP/w; mkdir -p "$W"; : >"$TMP/links.tsv"
+  case $mode in
+    staged) G diff --cached --raw -z --no-renames --diff-filter=ACMR | snap_raw _;;
+    all)
+      G ls-files -co --exclude-standard -z | while IFS= read -r -d '' f; do
+        if [ -L "$REPO/$f" ]; then snap_add _ "$f" 120000 file "$REPO/$f"
+        elif [ -f "$REPO/$f" ]; then snap_add _ "$f" 100644 file "$REPO/$f"; fi
+      done;;
+    history) G rev-list --all 2>/dev/null | snap_commits;;
+    range) revs=$(G rev-list "$range" 2>/dev/null) || { warn "scan: bad range $range"; return 2; }
+           printf '%s\n' "$revs" | snap_commits;;
+    push) snap_push;;
+  esac
+  scan_tree
+}
+
+# ------------------------------------------------------------------ settings
+JQLIB='
+def dedup: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
+def merge($a; $b):
+  if ($a|type)=="object" and ($b|type)=="object" then
+    reduce ($b|keys_unsorted[]) as $k ($a; .[$k] = (if has($k) then merge(.[$k]; $b[$k]) else $b[$k] end))
+  elif ($a|type)=="array" and ($b|type)=="array" then ($a + $b) | dedup
+  else $b end;
+def delta($a; $b):
+  if ($b|type)=="null" then $a
+  elif ($a|type)=="object" and ($b|type)=="object" then
+    ([ $a | to_entries[] | . as $e | delta($e.value; $b[$e.key]) as $d | {key:$e.key, value:$d} ] | from_entries) as $o
+    | if ($o|length)==0 then empty else $o end
+  elif ($a|type)=="array" and ($b|type)=="array" then
+    ($a - $b) as $x | if ($x|length)==0 then empty else $x end
+  elif $a == $b then empty
+  else $a end;
+'
+SETTINGS_BASE=
+json_or_empty() { if [ -s "$1" ]; then cat "$1"; else echo '{}'; fi; }
+render_json() { jq -n "$JQLIB"' merge($b; $m)' --argjson b "$(json_or_empty "$SETTINGS_BASE")" --argjson m "$(json_or_empty "$AIP/settings.machine.json")"; }
+
+settings_render() {
+  local live=$CLAUDE_HOME/settings.json out=$TMP/render.json ts old
+  render_json >"$out" || { warn "settings: render failed (invalid JSON in base or machine settings)"; return 2; }
+  mkdir -p "$CLAUDE_HOME" "$AIP"
+  if [ -f "$live" ]; then
+    ts=$(date +%Y%m%d-%H%M%S)
+    ( umask 077; cp "$live" "$live.bak-$ts" )
+    ls -1t "$live".bak-* 2>/dev/null | sed -n '11,$p' | while IFS= read -r old; do rm -f "$old"; done
+  fi
+  cp "$out" "$live.new" && mv "$live.new" "$live"
+  ( umask 077; cp "$out" "$AIP/settings.rendered.json" )
+}
+
+settings_absorb() {
+  local live=$CLAUDE_HOME/settings.json mach=$AIP/settings.machine.json last delta new key val cand hits
+  if [ "${1:-}" = --public ]; then
+    key=${2:-}; [ -n "$key" ] || usage
+    val=$(jq -c --arg k "$key" '.[$k] // empty' "$mach" 2>/dev/null)
+    [ -n "$val" ] || { warn "settings: key '$key' not in machine settings"; return 2; }
+    cand=$TMP/settings.base.json
+    mkdir -p "$TMP/pub"; cand=$TMP/pub/settings.base.json
+    jq -n "$JQLIB"' merge($b; {($k): $v})' --argjson b "$(json_or_empty "$SETTINGS_BASE")" --arg k "$key" --argjson v "$val" >"$cand" || return 2
+    hits=$(match_file "$cand" | awk -F'\t' '{print $1" "$3}' | sort -u | sed "s#^$TMP/pub/##")
+    if [ -n "$hits" ]; then printf '%s\n' "$hits"; return 1; fi
+    mkdir -p "$(dirname "$SETTINGS_BASE")"
+    cp "$cand" "$SETTINGS_BASE.new" && mv "$SETTINGS_BASE.new" "$SETTINGS_BASE"
+    jq --arg k "$key" 'del(.[$k])' "$mach" >"$mach.new" && mv "$mach.new" "$mach"
+    return 0
+  fi
+  [ $# -eq 0 ] || usage
+  [ -f "$live" ] || return 0
+  jq -e . "$live" >/dev/null 2>&1 || { warn "settings: live settings.json is not valid JSON"; return 2; }
+  if [ -f "$AIP/settings.rendered.json" ]; then last=$(cat "$AIP/settings.rendered.json"); else last=$(render_json) || return 2; fi
+  delta=$(jq -n "$JQLIB"' delta($a; $b) // {}' --argjson a "$(cat "$live")" --argjson b "$last") || return 2
+  [ "$delta" = '{}' ] && return 0
+  new=$(jq -n "$JQLIB"' merge($m; $d)' --argjson m "$(json_or_empty "$mach")" --argjson d "$delta") || return 2
+  mkdir -p "$AIP"
+  ( umask 077; printf '%s\n' "$new" | jq . >"$mach.new" ) && mv "$mach.new" "$mach"
+}
+
+cmd_settings() {
+  command -v jq >/dev/null 2>&1 || { warn "jq is required"; return 2; }
+  SETTINGS_BASE=$DOTFILES/claude/dot-claude/settings.base.json
+  local sub=${1:-}; [ $# -gt 0 ] && shift
+  case $sub in
+    absorb) settings_absorb "$@";;
+    render) settings_render;;
+    *) usage;;
+  esac
+}
+
+# ------------------------------------------------------------------ main
+main() {
+  [ $# -ge 1 ] || usage
+  local cmd=$1; shift
+  case $cmd in
+    -h|--help|help) usage;;
+    orgs|classify|relslug|terms|check|link|guard|lint|session-start|scan|settings) ;;
+    *) usage;;
+  esac
+  if ! command -v jq >/dev/null 2>&1; then
+    warn "jq is required"
+    case $cmd in guard|session-start) exit 0;; esac
+    exit 2
+  fi
+  if ! TMP=$(mktemp -d "${TMPDIR:-/tmp}/ai-memory.XXXXXX") || ! TMP=$(cd -P "$TMP" && pwd -P); then
+    warn "cannot create a temp dir"
+    case $cmd in guard|session-start) exit 0;; esac
+    exit 2
+  fi
+  HOMEC=$(canon "$HOME")
+  load_orgs
+  build_rules
+  case $cmd in
+    orgs) cmd_orgs "$@";;
+    classify) cmd_classify "$@";;
+    relslug) cmd_relslug "$@";;
+    terms) cmd_terms "$@";;
+    check) cmd_check "$@";;
+    link) cmd_link "$@";;
+    guard) cmd_guard "$@";;
+    lint) cmd_lint "$@";;
+    session-start) cmd_session_start "$@";;
+    scan) cmd_scan "$@";;
+    settings) cmd_settings "$@";;
+  esac
+}
+main "$@"
