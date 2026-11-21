@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Type `/mcp reconnect <server>` into every live interactive Claude session in tmux.
+
+  mcp-reconnect [server]        (default server: mcp_hub)
+
+Skips the session running this script and any session whose prompt isn't empty
+(text typed, editor or dialog open). Waits for each result and retries once.
+"""
+import glob, json, os, subprocess, sys, time
+
+SERVER = sys.argv[1] if len(sys.argv) > 1 else "mcp_hub"
+CMD = f"/mcp reconnect {SERVER}"
+OK = (f"reconnected to {SERVER}", f"Reconnected to {SERVER}")
+FAIL = "Failed to reconnect"
+
+
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True).stdout
+
+
+def ancestors():
+    pids, pid = set(), os.getpid()
+    while pid > 1:
+        pids.add(pid)
+        try:
+            pid = int(sh("ps", "-o", "ppid=", "-p", str(pid)).strip())
+        except ValueError:
+            break
+    return pids
+
+
+def prompt_empty(pane):
+    lines = [l for l in sh("tmux", "capture-pane", "-p", "-t", pane).splitlines() if l.startswith("❯\xa0")]
+    return bool(lines) and lines[-1][2:].strip(" \xa0") == ""
+
+
+def results(pane):
+    text = sh("tmux", "capture-pane", "-p", "-J", "-t", pane, "-S", "-2000")
+    return sum(text.count(o) for o in OK), text.count(FAIL)
+
+
+mine = ancestors()
+targets = []
+for f in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
+    try:
+        d = json.load(open(f))
+        os.kill(int(d["pid"]), 0)
+    except (OSError, ValueError, KeyError, json.JSONDecodeError):
+        continue
+    if d.get("kind") != "interactive" or not d.get("tmux") or int(d["pid"]) in mine:
+        continue
+    pane = d["tmux"].rsplit(".", 1)[-1]
+    if pane == os.environ.get("TMUX_PANE"):
+        continue
+    label = sh("tmux", "display", "-p", "-t", pane, "#S:#I #W").strip()
+    if label:
+        targets.append((pane, label))
+
+pending = {}
+for pane, label in sorted(targets, key=lambda t: t[1]):
+    if not prompt_empty(pane):
+        print(f"SKIP   {label}  (prompt not empty, or editor/dialog open)")
+        continue
+    pending[pane] = (label, results(pane), 0)
+    sh("tmux", "send-keys", "-t", pane, "-l", CMD)
+    sh("tmux", "send-keys", "-t", pane, "Enter")
+
+deadline = time.time() + 90
+while pending and time.time() < deadline:
+    time.sleep(3)
+    for pane, (label, (ok0, fail0), tries) in list(pending.items()):
+        ok, fail = results(pane)
+        if ok > ok0:
+            print(f"OK     {label}"); del pending[pane]
+        elif fail > fail0:
+            print(f"FAILED {label}"); del pending[pane]
+        elif tries == 0 and time.time() > deadline - 60 and prompt_empty(pane):
+            sh("tmux", "send-keys", "-t", pane, "-l", CMD)  # first send didn't register
+            sh("tmux", "send-keys", "-t", pane, "Enter")
+            pending[pane] = (label, (ok0, fail0), 1)
+for label, _, _ in pending.values():
+    print(f"NO RESULT {label}  (busy or queued; check the window)")

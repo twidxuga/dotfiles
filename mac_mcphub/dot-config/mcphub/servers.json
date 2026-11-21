@@ -51,7 +51,7 @@
         "eu1"
       ],
       "autoApprove": [],
-      "command": "/Users/rs/.local/bin/datadog_mcp_cli",
+      "command": "${HOME}/.local/bin/datadog_mcp_cli",
       "disabled": false
     },
     "fetch": {
@@ -73,9 +73,9 @@
         "--transport",
         "http-only",
         "--static-oauth-client-info",
-        "@/Users/rs/.config/mcphub-secrets/gmail-oauth-client.json",
+        "@${HOME}/.config/mcphub-secrets/gmail-oauth-client.json",
         "--static-oauth-client-metadata",
-        "@/Users/rs/.config/mcphub-secrets/gmail-oauth-metadata.json"
+        "@${HOME}/.config/mcphub-secrets/gmail-oauth-metadata.json"
       ],
       "autoApprove": [],
       "command": "npx",
@@ -251,6 +251,20 @@
       ],
       "command": "docker",
       "disabled": true
+    },
+    "vault-remote": {
+      "args": [
+        "-y",
+        "mcp-remote",
+        "${cmd: cat ~/.config/ai-private/mcp/vault-remote.url}",
+        "--header",
+        "Authorization: Bearer ${cmd: cat ~/.config/ai-private/mcp/vault-remote.token}",
+        "--transport",
+        "http-only"
+      ],
+      "autoApprove": [],
+      "command": "npx",
+      "disabled": false
     }
   },
   "nativeMCPServers": {

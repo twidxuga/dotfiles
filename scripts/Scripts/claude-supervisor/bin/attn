@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# attn: "which Claude session needs me" — state shared by hooks, tmux and the supervisor.
+#
+#   attn hook              hook entry point (Notification, Stop, UserPromptSubmit, SessionEnd);
+#                          reads the hook's JSON on stdin
+#   attn list [--json]     sessions that need you, oldest first
+#   attn status [--json]   every live session: its state, its team and subagents, and
+#                          whether it needs you ("idle" with team members still working
+#                          means it is waiting on them, not on you)
+#   attn clear-window WIN  you visited tmux window WIN (@id): clear its sessions
+#   attn statusline        one line for the supervisor's Claude status line
+#
+# One file per session in $ATTN_DIR/<session_id>.json. The window marker is the tmux
+# window option @attn (shown by the choose-tree bindings), recomputed from those files.
+# State is per machine, in ${XDG_STATE_HOME:-~/.local/state}/claude-supervisor.
+# Runs on macOS (BSD tools) and Linux (GNU tools).
+# Env (tests): CLAUDE_HOME, ATTN_DIR, ATTN_TMUX (tmux command, e.g. "tmux -L test"),
+# ATTN_SUPERVISOR_DIR (sessions started there are the supervisor: never marked;
+# default: this script's claude-supervisor directory),
+# ATTN_SUBAGENT_SECS (a subagent counts as working if its transcript changed within
+# this many seconds; default 90).
+set -u
+CLAUDE_HOME=${CLAUDE_HOME:-$HOME/.claude}
+SUP_DIR=${ATTN_SUPERVISOR_DIR:-$(cd "$(dirname "$0")/.." && pwd)}
+SUP_DIR=$(cd "$SUP_DIR" 2>/dev/null && pwd -P || echo "$SUP_DIR")   # ~/Scripts is a symlink
+ATTN_DIR=${ATTN_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-supervisor/attention}
+# is directory $1 the supervisor's (or inside it), however it was reached?
+is_sup_dir() {
+  local d; d=$(cd "$1" 2>/dev/null && pwd -P) || return 1
+  case $d in "$SUP_DIR" | "$SUP_DIR"/*) return 0 ;; esac; return 1
+}
+# file modification time in epoch seconds, BSD or GNU stat
+if stat -c %Y / >/dev/null 2>&1; then mtime() { stat -c %Y "$1"; }
+else mtime() { stat -f %m "$1"; }; fi
+read -r -a TMUX_CMD <<<"${ATTN_TMUX:-tmux}"
+t() { "${TMUX_CMD[@]}" "$@" 2>/dev/null; }
+
+# priority: what to show when a window holds several marked sessions
+prio() { case $1 in permission) echo 4 ;; question) echo 3 ;; waiting) echo 2 ;; *) echo 1 ;; esac; }
+
+# recompute the @attn marker of window $1 from the state files
+refresh_window() {
+  local win=$1 best="" bp=0 r p f
+  for f in "$ATTN_DIR"/*.json; do
+    [ -e "$f" ] || continue
+    [ "$(jq -r .window "$f")" = "$win" ] || continue
+    r=$(jq -r .reason "$f"); p=$(prio "$r")
+    [ "$p" -gt "$bp" ] && { bp=$p; best=$r; }
+  done
+  if [ -n "$best" ]; then t set-option -w -t "$win" @attn "$best"
+  else t set-option -wu -t "$win" @attn; fi
+}
+
+clear_session() {  # $1 = session id
+  local f="$ATTN_DIR/$1.json" win
+  [ -e "$f" ] || return 0
+  win=$(jq -r .window "$f"); rm -f "$f"
+  [ -n "$win" ] && refresh_window "$win"
+}
+
+# working team members of lead session $1: tmux members need a live pane, and
+# in-process ones count only while their lead lives (it does, if we're asked)
+team_active() {
+  local cfg="$CLAUDE_HOME/teams/session-${1:0:8}/config.json" m pane n=0
+  [ -r "$cfg" ] || { echo 0; return; }
+  while IFS=$'\t' read -r m pane; do
+    if [ "$pane" != "" ] && [ "$pane" != leader ] && [ "${pane#%}" != "$pane" ]; then
+      [ -n "$(t display-message -p -t "$pane" '#{pane_id}')" ] || continue
+    fi
+    n=$((n + 1))
+  done < <(jq -r '.members[]? | select(.name != "team-lead" and .isActive == true)
+                  | [.name, (.tmuxPaneId // "")] | @tsv' "$cfg" 2>/dev/null)
+  echo "$n"
+}
+team_total() {  # live members: tmux ones with a pane, in-process ones while working
+  local cfg="$CLAUDE_HOME/teams/session-${1:0:8}/config.json" active pane n=0
+  [ -r "$cfg" ] || { echo 0; return; }
+  while IFS=$'\t' read -r active pane; do
+    if [ "${pane#%}" != "$pane" ]; then
+      [ -n "$(t display-message -p -t "$pane" '#{pane_id}')" ] && n=$((n + 1))
+    elif [ "$active" = true ]; then n=$((n + 1)); fi
+  done < <(jq -r '.members[]? | select(.name != "team-lead")
+                  | [(.isActive // false | tostring), (.tmuxPaneId // "")] | @tsv' "$cfg" 2>/dev/null)
+  echo "$n"
+}
+# subagents of session $1 whose transcript was written recently
+subagents_active() {
+  local secs=${ATTN_SUBAGENT_SECS:-90} now f n=0 d
+  now=$(date +%s)
+  for d in "$CLAUDE_HOME"/projects/*/"$1"/subagents; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*.jsonl; do
+      [ -e "$f" ] || continue
+      [ $((now - $(mtime "$f"))) -le "$secs" ] && n=$((n + 1))
+    done
+  done
+  echo "$n"
+}
+# live interactive leads from the registry, one JSON object per line
+leads() {
+  local f pid
+  for f in "$CLAUDE_HOME"/sessions/*.json; do
+    [ -e "$f" ] || continue
+    pid=$(basename "$f" .json)
+    kill -0 "$pid" 2>/dev/null || continue
+    jq -c 'select(.kind == "interactive" and (.entrypoint // "cli") == "cli"
+                  and (.agentName // "") == "")' "$f" 2>/dev/null
+  done
+}
+
+hook() {
+  local in ev sid cwd reg pane win reason msg ntype
+  in=$(cat)
+  ev=$(jq -r '.hook_event_name // empty' <<<"$in")
+  sid=$(jq -r '.session_id // empty' <<<"$in")
+  cwd=$(jq -r '.cwd // empty' <<<"$in")
+  [ -n "$sid" ] || return 0
+  case $ev in
+  UserPromptSubmit | SessionEnd) clear_session "$sid"; return 0 ;;
+  Notification | Stop) ;;
+  *) return 0 ;;
+  esac
+  [ -n "$cwd" ] && is_sup_dir "$cwd" && return 0   # the supervisor itself
+  # the live-session registry says who this is and where it runs
+  reg=$(jq -c --arg s "$sid" 'select(.sessionId == $s)' "$CLAUDE_HOME"/sessions/*.json 2>/dev/null | head -1)
+  [ -n "$reg" ] || return 0
+  # only interactive leads: not teammates, not `claude -p` or background runs
+  jq -e '(.kind == "interactive") and ((.entrypoint // "cli") == "cli")
+         and ((.agentName // "") == "")' <<<"$reg" >/dev/null || return 0
+  pane=$(jq -r '.tmux // "" | sub("^.*\\."; "")' <<<"$reg")
+  [ -n "$pane" ] || return 0
+  win=$(t display-message -p -t "$pane" '#{window_id}') || return 0
+  [ -n "$win" ] || return 0
+  if [ "$ev" = Stop ]; then
+    # its teammates or subagents are still working: it's waiting on them, not on you;
+    # their report starts another turn, and that turn's Stop marks it
+    if [ "$(team_active "$sid")" -gt 0 ] || [ "$(subagents_active "$sid")" -gt 0 ]; then
+      clear_session "$sid"; return 0
+    fi
+    reason=finished msg="finished its turn"
+  else
+    ntype=$(jq -r '.notification_type // empty' <<<"$in")
+    msg=$(jq -r '.message // empty' <<<"$in")
+    case $ntype in
+    permission_prompt) reason=permission ;;
+    idle_prompt) reason=waiting ;;
+    elicitation_dialog | elicitation_url_dialog) reason=question ;;
+    agent_needs_input) reason=question msg="a teammate or subagent needs you: $msg" ;;
+    "") case $msg in *permission*) reason=permission ;; *) reason=waiting ;; esac ;;
+    *) return 0 ;;  # agent_completed, auth_*, quota_*, plugin_notification, …: not for you
+    esac
+  fi
+  # (Stop always replaces the mark: a turn can't end while a prompt is still open)
+  # you are already looking at it: nothing to flag
+  t list-clients -F '#{pane_id}' | grep -qx "$pane" && { clear_session "$sid"; return 0; }
+  mkdir -p "$ATTN_DIR"
+  jq -n --arg sid "$sid" --arg name "$(jq -r '.name // ""' <<<"$reg")" --arg pane "$pane" \
+    --arg window "$win" --arg reason "$reason" --arg message "$msg" --arg cwd "$cwd" \
+    '{session_id:$sid, name:$name, pane:$pane, window:$window, reason:$reason,
+      message:$message, cwd:$cwd, since:(now|floor)}' >"$ATTN_DIR/$sid.json.tmp" &&
+    mv "$ATTN_DIR/$sid.json.tmp" "$ATTN_DIR/$sid.json"
+  refresh_window "$win"
+}
+
+# drop marks that no longer hold: the pane is gone (closed without SessionEnd), or
+# Claude's registry says the session is busy again (a reply typed while it was busy is
+# queued without a UserPromptSubmit, and a late idle notification can re-mark it)
+prune() {
+  local f busy win changed=()
+  busy=$(jq -r 'select(.status == "busy") | .sessionId' "$CLAUDE_HOME"/sessions/*.json 2>/dev/null)
+  for f in "$ATTN_DIR"/*.json; do
+    [ -e "$f" ] || continue
+    if [ -z "$(t display-message -p -t "$(jq -r .pane "$f")" '#{pane_id}')" ] ||
+       grep -qx "$(jq -r .session_id "$f")" <<<"$busy"; then
+      win=$(jq -r .window "$f"); rm -f "$f"; changed+=("$win")
+    fi
+  done
+  for win in ${changed[@]+"${changed[@]}"}; do refresh_window "$win"; done
+}
+
+list() {
+  prune
+  local f out=()
+  for f in "$ATTN_DIR"/*.json; do [ -e "$f" ] && out+=("$f"); done
+  [ ${#out[@]} -gt 0 ] || { [ "${1:-}" = --json ] && echo '[]'; return 0; }
+  local now; now=$(date +%s)
+  jq -s 'sort_by(.since)' "${out[@]}" | if [ "${1:-}" = --json ]; then cat; else
+    jq -r --argjson now "$now" '.[] | [.reason, .name, .pane, .window,
+      ((($now - .since) / 60 | floor | tostring) + "m"), .message] | @tsv' |
+      while IFS=$'\t' read -r reason name pane win age msg; do
+        where=$(t display-message -p -t "$pane" '#{session_name}:#{window_index} #{window_name}')
+        printf '%-10s %-28s %-6s %s — %s\n' "$reason" "$where" "$age" "$name" "$msg"
+      done
+  fi
+}
+
+status() {
+  prune
+  local panes rows=() reg sid pane where st ta tt sa reason need
+  panes=$(t list-panes -a -F '#{pane_id}'$'\t''#{session_name}:#{window_index} #{window_name}' |
+          awk -F'\t' '!($1 in seen) || seen[$1] ~ /-popup:/ { seen[$1] = $2 } END { for (p in seen) print p "\t" seen[p] }')
+  while IFS= read -r reg; do
+    sid=$(jq -r .sessionId <<<"$reg")
+    pane=$(jq -r '.tmux // "" | sub("^.*\\."; "")' <<<"$reg")
+    where=$(awk -F'\t' -v p="$pane" '$1 == p { print $2 }' <<<"$panes")
+    st=$(jq -r '.status // "unknown"' <<<"$reg")
+    ta=$(team_active "$sid") tt=$(team_total "$sid") sa=$(subagents_active "$sid")
+    reason=""; [ -e "$ATTN_DIR/$sid.json" ] && reason=$(jq -r .reason "$ATTN_DIR/$sid.json")
+    # needs you: blocked on a prompt, or marked (finished/waiting) with nobody working
+    # for it; an idle session you have already visited is just idle
+    need=""
+    if [ "$st" = waiting ] || [ "$reason" = permission ] || [ "$reason" = question ]; then need=${reason:-waiting}
+    elif [ -n "$reason" ] && [ "$ta" -eq 0 ] && [ "$sa" -eq 0 ]; then need=$reason
+    fi
+    rows+=("$(jq -nc --argjson r "$reg" --arg where "${where:-outside tmux}" --arg st "$st" \
+      --argjson ta "$ta" --argjson tt "$tt" --argjson sa "$sa" --arg need "$need" \
+      '{name: $r.name, session_id: $r.sessionId, where: $where, state: $st, cwd: $r.cwd,
+        team_working: $ta, team_size: $tt, subagents_working: $sa, needs_you: $need}')")
+  done < <(leads | while IFS= read -r l; do
+             is_sup_dir "$(jq -r '.cwd // ""' <<<"$l")" || printf '%s\n' "$l"; done)
+  local all; all=$(printf '%s\n' "${rows[@]}" | jq -s 'sort_by((.needs_you == "") , .where)')
+  if [ "${1:-}" = --json ]; then echo "$all"; return; fi
+  jq -r '.[] | [ (if .needs_you != "" then "● " + .needs_you else "  " +
+      (if .state == "idle" and (.team_working + .subagents_working) > 0 then "on team" else .state end) end),
+      .where, .name,
+      ([ (if .team_size > 0 then "team \(.team_working)/\(.team_size) working" else empty end),
+         (if .subagents_working > 0 then "\(.subagents_working) subagent(s) working" else empty end)
+       ] | join(", "))] | @tsv' <<<"$all" |
+    while IFS=$'\t' read -r a w n x; do
+      # "●" is 3 bytes but one column: widen its field so columns line up
+      case $a in "●"*) wa=14 ;; *) wa=12 ;; esac
+      printf "%-${wa}s %-34s %-26s %s\n" "$a" "$w" "$n" "$x"
+    done
+}
+
+statusline() {
+  cat >/dev/null   # Claude passes session JSON on stdin; not needed
+  prune
+  local f parts=() reason where marked="" reg pane
+  for f in "$ATTN_DIR"/*.json; do
+    [ -e "$f" ] || continue
+    reason=$(jq -r .reason "$f"); marked+="$(jq -r .session_id "$f")"$'\n'
+    where=$(t display-message -p -t "$(jq -r .pane "$f")" '#{window_index}:#{window_name}')
+    parts+=("$where ($reason)")
+  done
+  # blocked on a prompt per Claude's registry, though no hook marked it (e.g. a
+  # dialog opened before the hooks were installed)
+  while IFS= read -r reg; do
+    grep -qx "$(jq -r .sessionId <<<"$reg")" <<<"$marked" && continue
+    is_sup_dir "$(jq -r '.cwd // ""' <<<"$reg")" && continue
+    pane=$(jq -r '.tmux // "" | sub("^.*\\."; "")' <<<"$reg"); [ -n "$pane" ] || continue
+    where=$(t display-message -p -t "$pane" '#{window_index}:#{window_name}')
+    [ -n "$where" ] && parts+=("$where (waiting)")
+  done < <(leads | jq -c 'select(.status == "waiting")')
+  if [ ${#parts[@]} -eq 0 ]; then echo "✓ nothing needs you"
+  else local IFS='|'; echo "● ${#parts[@]} need you: ${parts[*]}" | sed 's/|/ · /g'; fi
+}
+
+case ${1:-} in
+hook) hook ;;
+list) shift; list "$@" ;;
+status) shift; status "$@" ;;
+clear-window)
+  [ -n "${2:-}" ] || exit 2
+  for f in "$ATTN_DIR"/*.json; do
+    [ -e "$f" ] && [ "$(jq -r .window "$f")" = "$2" ] && rm -f "$f"
+  done
+  t set-option -wu -t "$2" @attn ;;
+statusline) statusline ;;
+*) sed -n '2,15p' "$0" >&2; exit 2 ;;
+esac
+exit 0

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Make sure the supervisor runs in a pane of tmux window TARGET (default twid:1),
+# right of the window's first pane. Run by popup-window.sh each time the popup opens.
+#
+#   supervisor-pane [TARGET]
+#
+# - no pane marked @supervisor in TARGET: split one off (80 columns), without focus
+# - the pane exists but Claude in it has exited: restart Claude in it
+# - Claude is running: nothing
+# Claude continues the latest supervisor conversation (--continue), or starts one.
+# Env (tests): SUPERVISOR_TMUX (tmux command), SUPERVISOR_CMD (command to run).
+set -u
+target=${1:-twid:1}
+dir=$(cd "$(dirname "$0")/.." && pwd)   # this claude-supervisor directory
+read -r -a T <<<"${SUPERVISOR_TMUX:-tmux}"
+bin=${CLAUDE_BIN:-$(command -v claude 2>/dev/null || echo "$HOME/.local/bin/claude")}
+claude="env -u ANTHROPIC_API_KEY $bin --dangerously-skip-permissions -n supervisor"
+cmd=${SUPERVISOR_CMD:-"$claude --continue || $claude"}
+run="$cmd; exec \${SHELL:-zsh} -l"   # drop to a shell when Claude exits
+
+"${T[@]}" has-session -t "=${target%%:*}" 2>/dev/null || exit 0
+pane=$("${T[@]}" list-panes -t "=$target" -F '#{pane_id} #{@supervisor}' 2>/dev/null |
+       awk '$2 == 1 { print $1; exit }')
+
+if [ -z "$pane" ]; then
+  first=$("${T[@]}" list-panes -t "=$target" -F '#{pane_id}' | head -1)
+  [ -n "$first" ] || exit 0
+  pane=$("${T[@]}" split-window -d -h -l 80 -t "$first" -c "$dir" -P -F '#{pane_id}' "$run") || exit 1
+  "${T[@]}" set-option -p -t "$pane" @supervisor 1
+  exit 0
+fi
+
+# is Claude (or the test command) still running under the pane's shell?
+ppid=$("${T[@]}" display-message -p -t "$pane" '#{pane_pid}')
+if ! pgrep -P "$ppid" -f "${SUPERVISOR_MATCH:-claude}" >/dev/null 2>&1; then
+  "${T[@]}" respawn-pane -k -t "$pane" -c "$dir" "$run"
+fi
+exit 0

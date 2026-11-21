@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# One-time setup of the Claude supervisor on this machine (macOS or Linux). Safe to rerun.
+#
+#   ~/Scripts/claude-supervisor/bin/install
+#
+# - registers the attention and policy hooks in ~/.claude/settings.json (backing it up
+#   first), replacing any earlier registration of them
+# - creates the per-machine policy file from policy.example.md, if there is none
+# Needs jq. The tmux side (window-list markers, popup) comes with the tmux config.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+settings=${CLAUDE_HOME:-$HOME/.claude}/settings.json
+policy=${XDG_CONFIG_HOME:-$HOME/.config}/claude-supervisor/policy.md
+attn='$HOME/Scripts/claude-supervisor/bin/attn hook'
+pol='$HOME/Scripts/claude-supervisor/bin/policy-hook.sh'
+
+command -v jq >/dev/null || { echo "install: needs jq" >&2; exit 1; }
+[ -f "$settings" ] || { mkdir -p "$(dirname "$settings")"; echo '{}' >"$settings"; }
+cp "$settings" "$settings.bak-$(date +%Y%m%d-%H%M%S)"
+
+tmp=$(mktemp)
+jq --arg a "$attn" --arg p "$pol" '
+  def h(c): {hooks: [{type: "command", command: c, timeout: 5}]};
+  # drop earlier registrations (this location or the old ~/.claude/supervisor one)
+  def ours: test("claude-supervisor/bin/|/\\.claude/supervisor/bin/");
+  def strip: map(.hooks |= map(select(.command | ours | not))) | map(select(.hooks | length > 0));
+  .hooks //= {}
+  | reduce ("Notification", "Stop", "SessionEnd", "UserPromptSubmit") as $e
+      (.; .hooks[$e] = ((.hooks[$e] // []) | strip))
+  | .hooks.Notification += [h($a)]
+  | .hooks.Stop += [h($a)]
+  | .hooks.SessionEnd += [h($a)]
+  | .hooks.UserPromptSubmit += [h($a), h($p)]' "$settings" >"$tmp"
+jq empty "$tmp" && mv "$tmp" "$settings"
+echo "hooks registered in $settings"
+
+if [ ! -e "$policy" ]; then
+  mkdir -p "$(dirname "$policy")"
+  cp "$here/../policy.example.md" "$policy"
+  echo "policy file created: $policy"
+else
+  echo "policy file kept: $policy"
+fi

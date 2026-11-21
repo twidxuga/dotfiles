@@ -59,16 +59,21 @@ description: Global coding standards and workflow rules applied to all sessions
 - Dynamically-imported packages (e.g., `playwright`, `@aws-sdk/client-bedrock-runtime`, `@aws-sdk/client-sesv2`) are especially vulnerable to this hoisting gap — always add them to root package.json if they're needed in production
 
 ## Reports & Diagrams
-- When producing any report or documentation that requires diagrams, use Mermaid by default
-- Exception: folder/directory trees must always use ASCII art, never Mermaid
+- Pick the diagram format by where it will be read:
+  - **Terminal replies** (chat output in Claude Code / OpenCode): use ASCII/Unicode box-drawing diagrams inside a plain code block, never Mermaid — the terminal shows Mermaid as unreadable source. Use one whenever a flow, architecture, sequence or state machine is complex enough that prose or a table would be hard to follow; keep it within ~100 columns
+  - **Markdown files** (`.md` written to disk: docs, READMEs, plans, specs, reports) and **Notion pages**: use Mermaid by default
+- Exception: folder/directory trees always use ASCII art, never Mermaid, wherever they appear
 - Never include raw `\n` escape sequences inside Mermaid node labels or box text — use `<br>` for line breaks within labels instead
-- This applies equally to Markdown output and Notion pages
 
 ## Communication
 - Be concise and direct — no preamble or flattery
 - Start work immediately without status announcements
 - Use todos for progress tracking
 - Report blockers immediately rather than working around them silently
+
+## Slack Posting
+- The mcphub Slack tool (`conversations_add_message`) with `content_type: text/markdown` strips newlines, so `•`/`-` bullets and paragraphs collapse into one run-on line. Any message with a list or more than one paragraph must be sent via the `blocks` parameter as Block Kit `rich_text` (`rich_text_section` for paragraphs, `rich_text_list` with `style: bullet|ordered` for lists, `style: {bold|code: true}` for emphasis, `link` elements for URLs). Keep `text` as a one-line fallback. Build the JSON with a short script and validate it before sending <!-- rule:rslk01 -->
+- `conversations_history`/`conversations_replies` return only the `text` fallback for block messages, so a read-back can't confirm the rendering. Get the blocks right before sending: the tool can't edit or delete a sent message <!-- rule:rslk02 -->
 
 ## opencode Configuration
 - Always test TUI startup (`opencode --print-logs &; sleep 8; kill $!`) — never only test `opencode run` (different port behaviour)

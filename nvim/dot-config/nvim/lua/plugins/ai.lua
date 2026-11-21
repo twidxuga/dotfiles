@@ -144,11 +144,31 @@ return {
     },
     build = "bundled_build.lua", -- Bundles `mcp-hub` binary along with the neovim plugin
     config = function()
+      -- Workaround for mcphub.nvim issue 296 (unfixed in 7cd5db3): the SSE `curl`
+      -- job keeps every line it receives (plenary enable_recording) and its progress
+      -- meter, so nvim's memory grows without bound (3 GB/day here, 50 GB after 5 days).
+      -- Remove once the issue is fixed upstream.
+      local Job = require("plenary.job")
+      local orig_new = Job.new
+      Job.new = function(self, o)
+        if
+          type(o) == "table"
+          and o.command == "curl"
+          and type(o.args) == "table"
+          and tostring(o.args[#o.args]):find("/api/events$")
+        then
+          o = vim.tbl_extend("force", o, {
+            enable_recording = false,
+            args = vim.list_extend({ "--silent", "--show-error" }, o.args),
+          })
+        end
+        return orig_new(self, o)
+      end
       require("mcphub").setup({
         --- `mcp-hub` binary related options-------------------
         config = vim.fn.expand("~/.config/mcphub/servers.json"), -- Absolute path to MCP Servers config file (will create if not exists)
         port = 37373, -- The port `mcp-hub` server listens to
-        shutdown_delay = 60 * 10 * 000, -- Delay in ms before shutting down the server when last instance closes (default: 10 minutes)
+        shutdown_delay = 60 * 10 * 1000, -- Delay in ms before shutting down the server when last instance closes (default: 10 minutes)
         use_bundled_binary = true, -- Use local `mcp-hub` binary (set this to true when using build = "bundled_build.lua")
         mcp_request_timeout = 60000, --Max time allowed for a MCP tool or resource to execute in milliseconds, set longer for long running tasks
         ---Chat-plugin related options-----------------

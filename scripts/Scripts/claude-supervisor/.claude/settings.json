@@ -1,0 +1,7 @@
+{
+  "statusLine": {
+    "type": "command",
+    "command": "$HOME/Scripts/claude-supervisor/bin/attn statusline",
+    "refreshInterval": 10
+  }
+}
