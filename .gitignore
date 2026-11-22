@@ -9,3 +9,7 @@ pgcli/dot-config/pgcli/log
 opencode/dot-config/opencode/package-lock.json
 opencode/dot-config/opencode/bun.lock
 opencode/dot-config/opencode/node_modules/
+
+# local-only
+.claude/
+*.private.yml

@@ -100,13 +100,11 @@
   {
     # Build darwin flake using:
     # $ darwin-rebuild build --flake .#Twids-iMac-Pro
-    #darwinConfigurations."HX7302" = nix-darwin.lib.darwinSystem {
     darwinConfigurations."Ricardos-MacBook-Pro" = nix-darwin.lib.darwinSystem {
       modules = [ configuration ];
     };
 
     # Expose the package set, including overlays, for convenience.
-    #darwinPackages = self.darwinConfigurations."HX7302".pkgs;
     darwinPackages = self.darwinConfigurations."Ricardos-MacBook-Pro".pkgs;
   };
 }

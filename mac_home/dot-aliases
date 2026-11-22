@@ -36,12 +36,6 @@ alias htop='sudo htop'
 alias localip="echo $(ifconfig | grep 'inet 192.168' | awk '{print $2}')"
 alias claude='env -u ANTHROPIC_API_KEY ~/.local/bin/claude --dangerously-skip-permissions'
 
-function ssoall {
-   aws sso login --profile bunch-2-dev && aws sso login --profile bunch-2-uat && aws sso login --profile bunch-2-prod
-}
-alias ssodev='aws sso login --profile bunch-2-dev'
-alias ssouat='aws sso login --profile bunch-2-uat'
-alias ssoprod='aws sso login --profile bunch-2-prod'
 
 # Copy stdin to the clipboard of whatever machine the terminal is on, via an
 # OSC 52 escape. Over ssh this reaches the LOCAL machine's clipboard (the
@@ -139,10 +133,5 @@ fi
 # stow stow (note that the target is the parent of the stow directory)
 alias st='stow -d ~/.dotfiles --dotfiles -v'
 
-# bunch aliases
-source "${HOME}/.bunch_aliases"
-
-# aws sso login
-function asl() {
-  aws sso login --profile "bunch-2${1}"
-}
+# Org-specific shell config (private, optional)
+if [ -r ~/.config/ai-private/shell.sh ]; then . ~/.config/ai-private/shell.sh; fi

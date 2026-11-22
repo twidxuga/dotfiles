@@ -18,18 +18,11 @@ vim.api.nvim_create_user_command(
   ":source ~/Documents/CV/Session.vim",
   { desc = "Start CV editing session" }
 )
-vim.api.nvim_create_user_command(
-  "Monadd",
-  ":source ~/Projects/Monadd/Session.vim",
-  { desc = "Start Monadd's session" }
-)
--- vim.api.nvim_create_user_command(
---   "HXCFAFilter", 
---   ":execute 'r !grep -ip \"cfa-\\d\\d\\d\" ~/Documents/QuickAccess/HX.md' | %s/\\(^.*\\(cfa-\\d\\d\\d\\).*$\\)/\\U\\2\\E - \\1/gi | %sort u",
---   { desc = "Filter CFAs from HX.md and compile a sorted list of all cases reference in there. Finally merge them into the current buffer" }
--- )
-vim.api.nvim_create_user_command(
-  "Bunch",
-  ":source ~/Bunch/Session.vim",
-  { desc = "Start Bunch's session" }
-)
+
+-- Private, machine-local session commands (optional): ~/.config/ai-private/nvim-*.lua
+for _, f in ipairs(vim.fn.glob("~/.config/ai-private/nvim-*.lua", false, true)) do
+  local ok, err = pcall(dofile, f)
+  if not ok then
+    vim.notify("post.lua: failed to load " .. f .. ": " .. tostring(err), vim.log.levels.WARN)
+  end
+end

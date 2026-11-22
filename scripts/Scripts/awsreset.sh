@@ -21,7 +21,12 @@
 # aws_secret_access_key = 
 # aws_session_token = 
 
-PROFILE="arn:aws:iam::465543865382:mfa/ricardo.santos"
+# MFA device serial (ARN), exported by the org shell file in ~/.config/ai-private/
+PROFILE="${AWSRESET_MFA_ARN:-}"
+if [ -z "$PROFILE" ]; then
+  echo "AWSRESET_MFA_ARN is not set: source the org shell file (~/.config/ai-private/<org>.sh)" >&2
+  exit 1
+fi
 
 # requires yubikey manager
 # requires enabled and running pcscd.service - systemctl status pcscd.service

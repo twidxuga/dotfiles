@@ -169,7 +169,7 @@ reply=$(curl -s -X POST "http://127.0.0.1:$PORT/session/$SID_B/message" \
 # 1. Find the target session (cross-project) via the find-session skill / SQLite
 sqlite3 ~/.local/share/opencode/opencode.db \
   "SELECT id, title, directory FROM session WHERE title LIKE '%sandbox%' ORDER BY time_updated DESC LIMIT 5;"
-# → ses_19eab2b32ffe0PftUbk85Lttj7 | sandbox | /Users/rs/Bunch/code/apps
+# → ses_19eab2b32ffe0PftUbk85Lttj7 | sandbox | ~/code/example-repo
 
 # 2. Find the opencode web port and confirm identity (returns title + agent)
 PORT=4096

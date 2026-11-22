@@ -19,6 +19,6 @@ source ~/.aliases
 source ~/.k8src
 
 # Added by LM Studio CLI (lms)
-export PATH="$PATH:/Users/ricardo.santos/.cache/lm-studio/bin"
+export PATH="$PATH:$HOME/.cache/lm-studio/bin"
 
-alias claude-mem='bun "/Users/rs/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs"'
+alias claude-mem='bun "$HOME/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs"'

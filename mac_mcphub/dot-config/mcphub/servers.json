@@ -43,7 +43,14 @@
     "customer-io": {
       "autoApprove": [],
       "disabled": false,
-      "url": "https://mcp-eu.customer.io/mcp"
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "${cmd: cat ~/.config/ai-private/mcp/customer-io.url}",
+        "--transport",
+        "http-only"
+      ]
     },
     "datadog": {
       "args": [

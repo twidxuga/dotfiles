@@ -144,7 +144,7 @@ return {
     },
     build = "bundled_build.lua", -- Bundles `mcp-hub` binary along with the neovim plugin
     config = function()
-      -- Workaround for mcphub.nvim issue 296 (unfixed in 7cd5db3): the SSE `curl`
+      -- Workaround for ravitemer/mcphub.nvim issue 296 (unfixed in 7cd5db3): the SSE `curl`
       -- job keeps every line it receives (plenary enable_recording) and its progress
       -- meter, so nvim's memory grows without bound (3 GB/day here, 50 GB after 5 days).
       -- Remove once the issue is fixed upstream.

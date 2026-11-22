@@ -38,3 +38,5 @@ zeromq
 jannis-baum/tap/vivify
 jstkdng/programs/ueberzugpp
 nodenv/nodenv/nodenv-default-packages
+gitleaks
+stow

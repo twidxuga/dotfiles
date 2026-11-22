@@ -11,10 +11,10 @@ export PATH=$NODENV_DIR/versions/$NODENV_VER/bin:$PATH
 export PATH="/opt/homebrew/opt/postgresql@16/bin:$PATH"
 # Dotnet (non-homebrew) path
 export PATH="$PATH:/usr/local/share/dotnet"
-export PATH="$PATH:/Users/rs/.dotnet/tools"
-export PATH="$PATH:/Users/rs/.go/bin"
+export PATH="$PATH:$HOME/.dotnet/tools"
+export PATH="$PATH:$HOME/.go/bin"
 # opencode
-export PATH=/Users/rs/.opencode/bin:$PATH
+export PATH=$HOME/.opencode/bin:$PATH
 
 export GOPATH=~/.go
 
@@ -38,10 +38,10 @@ then
   source ~/.env
 fi
 
-# Source HX environment variables (used by HX aliases) 
-if [[ -f ~/HX/.env/environment ]]
+# Machine-local environment (optional)
+if [[ -f ~/.config/ai-private/local.sh ]]
 then
-  source ~/HX/.env/environment
+  source ~/.config/ai-private/local.sh
 fi
 
 # OpenAI API key
@@ -77,14 +77,14 @@ fi
 # Base nix configuration
 export NIX_CONFG_DIR=$HOME/.config/nix
 
-# HX Mac
+# Homebrew
 eval "$(/opt/homebrew/bin/brew shellenv)"
 
 # export NVM_DIR="$HOME/.nvm"
 # [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"  # This loads nvm
 # [ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"  # This loads nvm bash_completion
-# export NVM_DIR="/Users/ricardo.santos/.nvm"
-# [ -s "/Users/ricardo.santos/.nvm/nvm.sh" ] && \. "/Users/ricardo.santos/.nvm/nvm.sh"
+# export NVM_DIR="$HOME/.nvm"
+# [ -s "$HOME/.nvm/nvm.sh" ] && \. "$HOME/.nvm/nvm.sh"
 
 alias colima="colima"
 eval "$(/opt/homebrew/bin/brew shellenv)"
@@ -104,7 +104,7 @@ then
 fi
 
 # bun completions
-[ -s "/Users/rs/.bun/_bun" ] && source "/Users/rs/.bun/_bun"
+[ -s "$HOME/.bun/_bun" ] && source "$HOME/.bun/_bun"
 
 # bun
 export BUN_INSTALL="$HOME/.bun"

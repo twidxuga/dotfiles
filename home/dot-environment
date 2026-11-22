@@ -21,12 +21,6 @@ then
   source ~/.env
 fi
 
-# Source monadd environment variables (used by monadd aliases) 
-if [[ -f ~/Projects/Monadd/.env/environment ]]
-then
-  source ~/Projects/Monadd/.env/environment
-fi
-
 # OpenAI API key
 if [[ ! -z $OPENAIKEYFILE ]]
 then
