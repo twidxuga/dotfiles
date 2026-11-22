@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for bin/ai-memory. Everything runs under a fake HOME in a mktemp dir: no real
 # HOME, ~/.claude, kb, org store or tmux server is touched.
-# shellcheck disable=SC2034,SC2088  # variables are read inside eval'd ok() conditions
+# shellcheck disable=SC2034,SC2088,SC2120  # variables are read inside eval'd ok() conditions
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 AM=$here/bin/ai-memory
@@ -106,78 +106,141 @@ ok "terms_plain" 'printf "%s\n" "$OUT" | grep -qxF AcmeCorp && printf "%s\n" "$O
 run terms --regex
 ok "terms_regex_separate" '[ "$OUT" = "\\bACM-[0-9]+\\b" ]'
 
-# ---------------------------------------------------------------- link
+# ---------------------------------------------------------------- route (link is an alias)
 mk_mem() { mkdir -p "$CLAUDE_HOME/projects/$1/memory"; }
 SLUG_P=$(slug "$HOME/Developer/foo")
 SLUG_O=$(slug "$HOME/Acme/code/apps")
+RP=$HOME/real/kb                                    # the personal store, real path
+asm() { jq -r '.autoMemoryDirectory // empty' "$1/.claude/settings.local.json" 2>/dev/null; }
+M=$CLAUDE_HOME/projects/$SLUG_P/memory
 
 reset; mkdir -p "$HOME/Developer/foo" "$HOME/Acme/code/apps"
 mk_mem "$SLUG_P"; mk_mem "$SLUG_O"
+echo a >"$CLAUDE_HOME/projects/$SLUG_P/memory/a.md"; echo b >"$CLAUDE_HOME/projects/$SLUG_O/memory/b.md"
+run route
+ok "route_writes_local_settings" '[ $RC -eq 0 ] && [ "$(asm "$HOME/Developer/foo")" = "$RP/memory/Developer-foo" ] && [ "$(asm "$HOME/Acme/code/apps")" = "$STORE/memory/Acme-code-apps" ] && [ -f "$RP/memory/Developer-foo/a.md" ] && [ -f "$STORE/memory/Acme-code-apps/b.md" ]'
+ok "route_creates_no_symlinks" '[ -z "$(find "$CLAUDE_HOME" "$HOME/Developer" "$HOME/Acme/code" -type l 2>/dev/null)" ] && [ ! -e "$M" ]'
+run route
+ok "route_idempotent" '[ $RC -eq 0 ] && [ -z "$OUT" ] && [ "$(asm "$HOME/Developer/foo")" = "$RP/memory/Developer-foo" ]'
+reset; mkdir -p "$HOME/Developer/foo"; mk_mem "$SLUG_P"; echo a >"$M/a.md"
 run link
-ok "link_creates_symlink" '[ $RC -eq 0 ] && [ -L "$CLAUDE_HOME/projects/$SLUG_P/memory" ] && [ -d "$PERS/memory/Developer-foo" ] && [ "$(cd -P "$CLAUDE_HOME/projects/$SLUG_P/memory" && pwd -P)" = "$(cd -P "$PERS/memory/Developer-foo" && pwd -P)" ] && [ -L "$CLAUDE_HOME/projects/$SLUG_O/memory" ] && [ -d "$STORE/memory/Acme-code-apps" ]'
-run link
-ok "link_idempotent" '[ $RC -eq 0 ] && [ -z "$OUT" ] && [ -L "$CLAUDE_HOME/projects/$SLUG_P/memory" ]'
+ok "link_is_alias_of_route" '[ $RC -eq 0 ] && [ -f "$RP/memory/Developer-foo/a.md" ] && [ "$(asm "$HOME/Developer/foo")" = "$RP/memory/Developer-foo" ]'
+
+reset; mkdir -p "$HOME/Developer/foo/.claude"; mk_mem "$SLUG_P"
+echo '{"permissions":{"allow":["Bash(ls)"]},"x":1}' >"$HOME/Developer/foo/.claude/settings.local.json"
+run route
+ok "route_preserves_other_local_keys" '[ $RC -eq 0 ] && [ "$(jq -c ".permissions.allow" "$HOME/Developer/foo/.claude/settings.local.json")" = "[\"Bash(ls)\"]" ] && [ "$(jq .x "$HOME/Developer/foo/.claude/settings.local.json")" = 1 ] && [ "$(asm "$HOME/Developer/foo")" = "$RP/memory/Developer-foo" ] && [ "$(ls "$CLAUDE_HOME"/ai-memory-backups/* | wc -l | tr -d " ")" -eq 1 ] && [ -z "$(find "$HOME/Developer/foo" -name "*.bak*")" ]'
+echo '{bad json' >"$HOME/Developer/foo/.claude/settings.local.json"; mk_mem "$SLUG_P"
+run route
+ok "route_invalid_local_json_untouched" '[ $RC -eq 0 ] && [ "$(cat "$HOME/Developer/foo/.claude/settings.local.json")" = "{bad json" ] && printf "%s\n" "$OUT" | grep -qi "not valid json"'
+
+reset; mkdir -p "$HOME/Developer/repo"; git -C "$HOME/Developer/repo" init -q; mk_mem "$(slug "$HOME/Developer/repo")"
+run route
+RX=$HOME/Developer/repo/.git/info/exclude
+ok "route_excludes_in_git_info" '[ $RC -eq 0 ] && git -C "$HOME/Developer/repo" check-ignore -q .claude/settings.local.json && [ "$(grep -cxF ".claude/settings.local.json" "$RX")" -eq 1 ] && [ ! -e "$HOME/Developer/repo/.gitignore" ]'
+run route
+ok "route_exclude_idempotent" '[ -z "$OUT" ] && [ "$(grep -cxF ".claude/settings.local.json" "$RX")" -eq 1 ]'
+reset; mkdir -p "$HOME/Developer/repo"; git -C "$HOME/Developer/repo" init -q; echo ".claude/" >"$HOME/Developer/repo/.gitignore"; mk_mem "$(slug "$HOME/Developer/repo")"
+run route
+ok "route_exclude_skipped_when_ignored" '[ $RC -eq 0 ] && ! grep -qF "settings.local.json" "$HOME/Developer/repo/.git/info/exclude"'
+reset; mkdir -p "$HOME/Developer/repo"; git -C "$HOME/Developer/repo" init -q -b main; git -C "$HOME/Developer/repo" commit -q --allow-empty -m i
+git -C "$HOME/Developer/repo" worktree add -q "$HOME/Developer/wt" -b wt
+mk_mem "$(slug "$HOME/Developer/wt")"; echo w >"$CLAUDE_HOME/projects/$(slug "$HOME/Developer/wt")/memory/w.md"
+run route
+ok "route_worktree_uses_repo_root" '[ $RC -eq 0 ] && [ "$(asm "$HOME/Developer/repo")" = "$RP/memory/Developer-repo" ] && [ ! -e "$HOME/Developer/wt/.claude/settings.local.json" ] && [ -f "$RP/memory/Developer-repo/w.md" ] && git -C "$HOME/Developer/wt" check-ignore -q .claude/settings.local.json'
 
 reset; mkdir -p "$HOME/Developer/foo"
-M=$CLAUDE_HOME/projects/$SLUG_P/memory; T=$PERS/memory/Developer-foo
+T=$RP/memory/Developer-foo
 mk_mem "$SLUG_P"; mkdir -p "$T"
 echo uniq >"$M/a.md"; echo same >"$M/b.md"; echo mine >"$M/c.md"
 echo same >"$T/b.md"; echo theirs >"$T/c.md"
-run link
+run route
 n=$(ls "$T" | wc -l | tr -d ' ')
-ok "link_merges_existing_dir" '[ $RC -eq 0 ] && [ -L "$M" ] && [ "$n" -eq 4 ] && grep -q uniq "$T/a.md" && grep -q theirs "$T/c.md" && cat "$T"/c.from-*.md | grep -q mine'
+ok "route_moves_default_dir" '[ $RC -eq 0 ] && [ ! -e "$M" ] && [ -d "$CLAUDE_HOME/projects/$SLUG_P" ] && [ "$n" -eq 4 ] && grep -q uniq "$T/a.md" && grep -q theirs "$T/c.md" && cat "$T"/c.from-*.md | grep -q mine'
 
 reset; mkdir -p "$HOME/Developer/foo"; mk_mem "$SLUG_P"
 echo "AcmeCorp runbook" >"$M/deploy.md"; echo "just notes" >"$M/ok.md"
-run link
-ok "link_diverts_org_file" '[ $RC -eq 0 ] && [ -f "$STORE/kb/deploy.md" ] && [ -f "$T/ok.md" ] && [ ! -e "$T/deploy.md" ] && [ ! -e "$STORE/memory/Developer-foo/deploy.md" ] && grep -qF "kb/deploy.md" "$STORE/CLAUDE.md"'
+run route
+ok "route_diverts_org_file" '[ $RC -eq 0 ] && [ -f "$STORE/kb/deploy.md" ] && [ -f "$T/ok.md" ] && [ ! -e "$T/deploy.md" ] && [ ! -e "$STORE/memory/Developer-foo/deploy.md" ] && grep -qF "kb/deploy.md" "$STORE/CLAUDE.md"'
 
 reset; mkdir -p "$HOME/Developer/foo"; mk_mem "$SLUG_P"
 printf -- '- [Clean](ok.md) - fine\n- [Runbook](ok.md) - AcmeCorp deploy notes\n' >"$M/MEMORY.md"; echo notes >"$M/ok.md"
-run link
-ok "link_diverts_index_line_not_file" '[ $RC -eq 0 ] && grep -q Clean "$T/MEMORY.md" && ! grep -q AcmeCorp "$T/MEMORY.md" && grep -q AcmeCorp "$STORE/kb/memory-index.md" && [ -f "$T/ok.md" ]'
+run route
+ok "route_diverts_index_line_not_file" '[ $RC -eq 0 ] && grep -q Clean "$T/MEMORY.md" && ! grep -q AcmeCorp "$T/MEMORY.md" && grep -q AcmeCorp "$STORE/kb/memory-index.md" && [ -f "$T/ok.md" ]'
 
 reset; mkdir -p "$HOME/Developer/foo"
 mk_mem -nowhere-x; echo keep >"$CLAUDE_HOME/projects/-nowhere-x/memory/f.md"
-run link
-ok "link_unknown_slug_untouched" '[ $RC -eq 0 ] && [ ! -L "$CLAUDE_HOME/projects/-nowhere-x/memory" ] && [ -f "$CLAUDE_HOME/projects/-nowhere-x/memory/f.md" ] && printf "%s\n" "$OUT" | grep -q "unknown.*-nowhere-x"'
+mk_mem "${HS}-gone-dir"; echo keep >"$CLAUDE_HOME/projects/${HS}-gone-dir/memory/f.md"
+run route
+ok "route_unknown_slug_untouched" '[ $RC -eq 0 ] && [ -f "$CLAUDE_HOME/projects/-nowhere-x/memory/f.md" ] && [ -f "$CLAUDE_HOME/projects/${HS}-gone-dir/memory/f.md" ] && printf "%s\n" "$OUT" | grep -q "unknown.*-nowhere-x" && printf "%s\n" "$OUT" | grep -q "unknown.*gone-dir"'
 
-reset; mkdir -p "$HOME/Developer/foo"; mk_mem "$SLUG_P"; echo x >"$M/a.md"
-run link --dry-run
-ok "link_dry_run" '[ $RC -eq 0 ] && [ ! -L "$M" ] && [ -f "$M/a.md" ] && [ ! -e "$T" ] && printf "%s\n" "$OUT" | grep -qi would'
+reset; mkdir -p "$HOME/Developer/foo"; mk_mem "$SLUG_P"; echo x >"$M/a.md"; echo y >"$M/b.md"; echo "AcmeCorp z" >"$M/c.md"
+run route --dry-run
+ok "route_dry_run" '[ $RC -eq 0 ] && [ -f "$M/a.md" ] && [ ! -e "$HOME/Developer/foo/.claude" ] && [ ! -e "$T" ] && printf "%s\n" "$OUT" | grep -qi "would route.*Developer/foo" && printf "%s\n" "$OUT" | grep -q "3 file" && printf "%s\n" "$OUT" | grep -q "1 divert" && ! printf "%s\n" "$OUT" | grep -q AcmeCorp'
 
-reset
-mk_mem -Users-dev--claude; mk_mem -home-dev--claude; echo m >"$CLAUDE_HOME/projects/-home-dev--claude/memory/x.md"
-run link
-ok "link_linux_home_shares_dirs" '[ $RC -eq 0 ] && [ -L "$CLAUDE_HOME/projects/-Users-dev--claude/memory" ] && [ -L "$CLAUDE_HOME/projects/-home-dev--claude/memory" ] && [ -f "$CLAUDE_HOME/projects/-Users-dev--claude/memory/x.md" ] && [ -f "$PERS/memory/-claude/x.md" ]'
+reset; mk_mem "$HS"; mk_mem "${HS}--claude"
+echo h >"$CLAUDE_HOME/projects/$HS/memory/h.md"; echo c >"$CLAUDE_HOME/projects/${HS}--claude/memory/c.md"
+run route
+ok "route_home_and_dot_claude_roots" '[ $RC -eq 0 ] && [ "$(jq -r .autoMemoryDirectory "$CLAUDE_HOME/settings.local.json")" = "$RP/memory/-home" ] && [ "$(jq -r .autoMemoryDirectory "$CLAUDE_HOME/.claude/settings.local.json")" = "$RP/memory/-claude" ] && [ -f "$RP/memory/-home/h.md" ] && [ -f "$RP/memory/-claude/c.md" ]'
+
+reset; mkdir -p "$HOME/Developer/foo"; mk_mem "$SLUG_P"
+run route
+v=$(asm "$HOME/Developer/foo")
+ok "route_real_paths_no_symlink_parent" '[ -n "$v" ] && ! printf "%s" "$v" | grep -q linkparent && [ "$(cd -P "$v" && pwd -P)" = "$v" ] && [ -d "$v" ]'
 
 reset; mkdir -p "$HOME/Acme/code/apps"
-run link --cwd "$HOME/Acme/code/apps"
-ok "link_cwd_precreates" '[ $RC -eq 0 ] && [ -L "$CLAUDE_HOME/projects/$SLUG_O/memory" ] && [ -d "$STORE/memory/Acme-code-apps" ]'
-
+run route --cwd "$HOME/Acme/code/apps"
+ok "route_cwd_precreates" '[ $RC -eq 0 ] && [ "$(asm "$HOME/Acme/code/apps")" = "$STORE/memory/Acme-code-apps" ] && [ -d "$STORE/memory/Acme-code-apps" ]'
 reset; mkdir -p "$HOME/Acme/code/apps"
-runin "{\"cwd\":\"$HOME/Acme/code/apps\",\"hook_event_name\":\"SessionStart\"}" link --quiet --cwd-from-stdin
-ok "link_cwd_from_stdin" '[ $RC -eq 0 ] && [ -z "$OUT" ] && [ -L "$CLAUDE_HOME/projects/$SLUG_O/memory" ]'
-
+runin "{\"cwd\":\"$HOME/Acme/code/apps\",\"hook_event_name\":\"SessionStart\"}" route --quiet --cwd-from-stdin
+ok "route_cwd_from_stdin" '[ $RC -eq 0 ] && [ -z "$OUT" ] && [ "$(asm "$HOME/Acme/code/apps")" = "$STORE/memory/Acme-code-apps" ]'
 reset; mkdir -p "$HOME/Developer/repo/a/b"; git -C "$HOME/Developer/repo" init -q
-run link --cwd "$HOME/Developer/repo/a/b"
-ok "link_cwd_subdir_uses_repo_root" '[ $RC -eq 0 ] && [ -L "$CLAUDE_HOME/projects/$(slug "$HOME/Developer/repo")/memory" ] && [ ! -e "$CLAUDE_HOME/projects/$(slug "$HOME/Developer/repo/a/b")" ]'
+run route --cwd "$HOME/Developer/repo/a/b"
+ok "route_cwd_subdir_uses_repo_root" '[ $RC -eq 0 ] && [ -n "$(asm "$HOME/Developer/repo")" ] && [ ! -e "$HOME/Developer/repo/a/b/.claude" ]'
+reset; mkdir -p "$HOME/Acme/code" "$HOME/Acme/other"
+run route
+ok "route_paths_list_roots" '[ $RC -eq 0 ] && [ "$(asm "$HOME/Acme/code")" = "$STORE/memory/Acme-code" ] && [ "$(asm "$HOME/Acme/other")" = "$STORE/memory/Acme-other" ] && [ ! -e "$HOME/Acme/.ai-private/.claude" ]'
 
 reset; mkdir -p "$HOME/Developer/foo"; mk_mem "$SLUG_P"
 mkdir -p "$M/.omc"; echo s >"$M/.omc/state"; echo d >"$M/.DS_Store"; echo n >"$M/n.md"
-run link
-ok "link_skips_dotdirs" '[ $RC -eq 0 ] && [ ! -L "$M" ] && [ -f "$M/.omc/state" ] && [ -f "$M/.DS_Store" ] && [ -f "$T/n.md" ] && [ ! -e "$T/.omc" ] && printf "%s\n" "$OUT" | grep -q "not linked"'
+run route
+ok "route_skips_dotdirs" '[ $RC -eq 0 ] && [ -d "$M" ] && [ -f "$M/.omc/state" ] && [ -f "$M/.DS_Store" ] && [ -f "$T/n.md" ] && [ ! -e "$T/.omc" ] && printf "%s\n" "$OUT" | grep -q "remain"'
 
 reset; mkdir -p "$HOME/Developer/foo"; mk_mem "$SLUG_P"
 for i in 1 2 3 4 5 6; do echo "f$i" >"$M/f$i.md"; done
-( "$AM" link >/dev/null 2>&1; echo $? >"$tmp/rc1" ) &
-( "$AM" link >/dev/null 2>&1; echo $? >"$tmp/rc2" ) &
+( "$AM" route >/dev/null 2>&1; echo $? >"$tmp/rc1" ) &
+( "$AM" route >/dev/null 2>&1; echo $? >"$tmp/rc2" ) &
 wait
-ok "link_concurrent_two_runs" '[ "$(cat "$tmp/rc1")" = 0 ] && [ "$(cat "$tmp/rc2")" = 0 ] && [ -L "$M" ] && [ "$(ls "$T" | wc -l | tr -d " ")" -eq 6 ] && [ ! -e "$CLAUDE_HOME/.ai-memory.lock" ]'
+ok "route_concurrent_two_runs" '[ "$(cat "$tmp/rc1")" = 0 ] && [ "$(cat "$tmp/rc2")" = 0 ] && [ ! -e "$M" ] && [ "$(ls "$T" | wc -l | tr -d " ")" -eq 6 ] && [ ! -e "$CLAUDE_HOME/.ai-memory.lock" ]'
 mkdir "$CLAUDE_HOME/.ai-memory.lock"; echo 999999 >"$CLAUDE_HOME/.ai-memory.lock/pid"
-rm -f "$M"; mk_mem "$SLUG_P"; echo z >"$M/z.md"
-run link
-ok "link_stale_lock_cleaned" '[ $RC -eq 0 ] && [ -L "$M" ] && [ ! -e "$CLAUDE_HOME/.ai-memory.lock" ]'
+mk_mem "$SLUG_P"; echo z >"$M/z.md"
+run route
+ok "route_stale_lock_cleaned" '[ $RC -eq 0 ] && [ -f "$T/z.md" ] && [ ! -e "$CLAUDE_HOME/.ai-memory.lock" ]'
+
+# a legacy symlinked default dir pointing at the target is removed, never recreated
+reset; mkdir -p "$HOME/Developer/foo" "$T"; mkdir -p "$CLAUDE_HOME/projects/$SLUG_P"; ln -s "$T" "$M"
+run route
+ok "route_removes_legacy_symlink" '[ $RC -eq 0 ] && [ ! -e "$M" ] && [ ! -L "$M" ] && [ -n "$(asm "$HOME/Developer/foo")" ]'
+
+# a root whose settings point elsewhere is left alone and reported
+reset; mkdir -p "$HOME/Developer/foo/.claude" "$HOME/elsewhere"; mk_mem "$SLUG_P"; echo a >"$M/a.md"
+echo "{\"autoMemoryDirectory\":\"$HOME/elsewhere\"}" >"$HOME/Developer/foo/.claude/settings.local.json"
+run route
+ok "route_misrouted_left_alone" '[ $RC -eq 0 ] && [ "$(asm "$HOME/Developer/foo")" = "$HOME/elsewhere" ] && [ -f "$M/a.md" ] && printf "%s\n" "$OUT" | grep -q "misrouted"'
+
+# Claude's 200 character slug cap (hash vectors computed with the algorithm from the 2.1.330 binary)
+P1="/home/dev/Developer/$(printf 'a%.0s' $(seq 1 120))/$(printf 'b%.0s' $(seq 1 120))"
+P2="/home/dev/Developer/$(printf 'zq x_%.0s' $(seq 1 60))/proj"
+run slug "$P1"; s1=$OUT
+run slug "$P2"; s2=$OUT
+run slug "/home/dev/short"
+ok "slug_cap_200_hash" '[ ${#s1} -eq 207 ] && [ "${s1#*-}" != "$s1" ] && [ "${s1##*-}" = lu6hhr ] && [ "${s2##*-}" = xz3sdo ] && [ "$OUT" = "-home-dev-short" ]'
+reset; LONG=$HOME/Developer/$(printf 'a%.0s' $(seq 1 120))/$(printf 'b%.0s' $(seq 1 120)); mkdir -p "$LONG"
+run slug "$LONG"; ls1=$OUT
+mk_mem "$ls1"; echo l >"$CLAUDE_HOME/projects/$ls1/memory/l.md"
+mk_mem "${ls1%-*}-zzzzzz"; echo l >"$CLAUDE_HOME/projects/${ls1%-*}-zzzzzz/memory/l.md"
+run route
+ok "route_long_slug_maps_and_bad_hash_unknown" '[ $RC -eq 0 ] && [ -n "$(asm "$LONG")" ] && [ ! -e "$CLAUDE_HOME/projects/$ls1/memory" ] && [ -f "$CLAUDE_HOME/projects/${ls1%-*}-zzzzzz/memory/l.md" ] && printf "%s\n" "$OUT" | grep -q "unknown.*zzzzzz"'
 
 # ---------------------------------------------------------------- guard
 reset
@@ -209,6 +272,11 @@ ok "guard_through_dotfiles_symlink" '[ $RC -eq 2 ]'
 mkdir -p "$CLAUDE_HOME/projects/p3/memory"
 gw "$CLAUDE_HOME/projects/p3/memory/n.md" "AcmeCorp"
 ok "guard_unlinked_project_memory" '[ $RC -eq 2 ]'
+gw "$RP/memory/x/n.md" "AcmeCorp in a routed personal target"
+ok "guard_routed_personal_target_blocks" '[ $RC -eq 2 ]'
+mkdir -p "$STORE/memory/Acme-code-apps"
+gw "$STORE/memory/Acme-code-apps/n.md" "AcmeCorp in a routed org target"
+ok "guard_routed_org_target_allowed" '[ $RC -eq 0 ]'
 gw "$PERS/memory/x/acme-2-dev.md" "clean body"
 ok "guard_term_in_path" '[ $RC -eq 2 ]'
 runin "$(jq -nc --arg p "$PERS/memory/x/nb.ipynb" '{tool_name:"NotebookEdit",tool_input:{notebook_path:$p,new_source:"x = \"AcmeCorp\""},cwd:"/nowhere"}')" guard
@@ -284,11 +352,19 @@ ok "lint_lists_marker_files" 'printf "%s\n" "$OUT" | grep -q "^note marker .*mk.
 rm "$PERS/memory/-p/mk.md"; printf -- '- [One](one.md)\n' >"$PERS/memory/-p/MEMORY.md"
 mkdir -p "$HOME/Developer/foo"; mk_mem "$SLUG_P"
 run lint
-ok "lint_unlinked_memory_dir" '[ $RC -eq 1 ] && printf "%s\n" "$OUT" | grep -q "^unlinked $SLUG_P"'
-rm -rf "$CLAUDE_HOME/projects/$SLUG_P/memory"; mkdir -p "$PERS/memory/-other"; ln -s "$PERS/memory/-other" "$CLAUDE_HOME/projects/$SLUG_P/memory"
+ok "lint_empty_default_dir_clean" '[ $RC -eq 0 ]'
+echo n >"$M/n.md"; printf -- '- [N](n.md)\n' >"$M/MEMORY.md"
 run lint
-ok "lint_wrong_link" '[ $RC -eq 1 ] && printf "%s\n" "$OUT" | grep -q "^wrong-link $SLUG_P"'
-rm -rf "$CLAUDE_HOME/projects/$SLUG_P"; rmdir "$PERS/memory/-other"
+ok "lint_unrouted_default_dir" '[ $RC -eq 1 ] && printf "%s\n" "$OUT" | grep -q "^unrouted $SLUG_P"'
+mkdir -p "$HOME/Developer/foo/.claude" "$HOME/elsewhere"
+echo "{\"autoMemoryDirectory\":\"$HOME/elsewhere\"}" >"$HOME/Developer/foo/.claude/settings.local.json"
+run lint
+ok "lint_misrouted" '[ $RC -eq 1 ] && printf "%s\n" "$OUT" | grep -q "^misrouted .*Developer/foo"'
+echo "{\"autoMemoryDirectory\":\"$RP/memory/Developer-foo\"}" >"$HOME/Developer/foo/.claude/settings.local.json"
+rm -rf "$CLAUDE_HOME/projects/$SLUG_P/memory"
+run lint
+ok "lint_routed_clean" '[ $RC -eq 0 ] && [ -z "$OUT" ]'
+rm -rf "$CLAUDE_HOME/projects/$SLUG_P" "$HOME/Developer/foo"
 rm "$STORE/terms/domains.txt"
 run lint
 ok "lint_org_missing_domains" '[ $RC -eq 1 ] && printf "%s\n" "$OUT" | grep -q "^org-incomplete acme domains.txt"'
@@ -408,9 +484,111 @@ ok "settings_absorb_public_moves_key" '[ $RC -eq 0 ] && [ "$(jq -r .extra "$DOT/
 reset; mkdir -p "$HOME/Acme/code/apps"
 mkdir -p "$PERS/memory/-p"; echo x >"$PERS/memory/-p/lonely.md"; printf -- '- [x](x.md)\n' >"$PERS/memory/-p/MEMORY.md"
 runin "{\"cwd\":\"$HOME/Acme/code/apps\"}" session-start
-ok "session_start_links_then_lints" '[ $RC -eq 0 ] && [ -L "$CLAUDE_HOME/projects/$SLUG_O/memory" ] && printf "%s\n" "$OUT" | grep -q "^ai-memory: [0-9]* findings, run ai-memory lint$"'
+ok "session_start_routes_then_lints" '[ $RC -eq 0 ] && [ "$(asm "$HOME/Acme/code/apps")" = "$STORE/memory/Acme-code-apps" ] && printf "%s\n" "$OUT" | grep -q "^ai-memory: [0-9]* findings, run ai-memory lint$"'
 runin 'garbage' session-start
 ok "session_start_never_fails" '[ $RC -eq 0 ]'
+
+# ---------------------------------------------------------------- install
+INST=$here/bin/install
+BASE_REAL=$(cd "$here/../../.." && pwd)/claude/dot-claude/settings.base.json
+inst() { OUT=$("$INST" "$@" 2>&1); RC=$?; }
+GHSTUB=$tmp/gh-stub; printf '#!/bin/sh\necho "{\\"id\\":123,\\"login\\":\\"dev\\"}"\n' >"$GHSTUB"; chmod +x "$GHSTUB"
+export AI_MEMORY_GH=$GHSTUB
+GHDOM=users.noreply.github.com
+inst_fixture() {
+  reset; rm -rf "$HOME/.config/opencode" "$HOME/.config/tmuxinator"
+  mkdir -p "$STORE/config/tmuxinator" "$STORE/skills/sk1" "$STORE/commands" "$CLAUDE_HOME/skills"
+  echo sh >"$STORE/config/acme.sh"; echo ssh >"$STORE/config/ssh_config"; echo lua >"$STORE/config/nvim.lua"
+  echo y >"$STORE/config/tmuxinator/acme.yml"; echo s >"$STORE/skills/sk1/SKILL.md"
+  echo md >"$STORE/commands/c1.md"; echo js >"$STORE/commands/c2.json"
+  mkdir -p "$DOT/opencode/dot-config/opencode/command" "$HOME/.config"
+  ln -s "$DOT/opencode/dot-config/opencode" "$HOME/.config/opencode"
+  git -C "$DOT" init -q -b main
+}
+snapshot() { { find "$AIP" "$CLAUDE_HOME/skills" "$CLAUDE_HOME/commands" "$HOME/.config/tmuxinator" -type l -exec ls -l {} + 2>/dev/null; shasum "$AIP/CLAUDE.md"; } | sed "s#$tmp##g" | sort; }
+
+inst_fixture; rm -rf "$AIP"
+inst
+ok "install_no_orgs" '[ $RC -eq 0 ] && [ -d "$AIP" ] && [ -f "$AIP/CLAUDE.md" ] && ! grep -q "^@" "$AIP/CLAUDE.md" && grep -q "machine-local:start" "$AIP/CLAUDE.md" && [ "$(ls -ld "$AIP" | cut -c1-10)" = drwx------ ] && printf "%s\n" "$OUT" | grep -qi "settings.base.json" && [ ! -e "$CLAUDE_HOME/settings.json" ]'
+
+inst_fixture
+inst
+ok "install_links_org_skills_and_config" '[ $RC -eq 0 ] && [ "$(readlink "$CLAUDE_HOME/skills/sk1")" = "$STORE/skills/sk1" ] && [ "$(readlink "$AIP/skills/sk1")" = "$STORE/skills/sk1" ] && [ "$(readlink "$CLAUDE_HOME/commands/c1.md")" = "$STORE/commands/c1.md" ] && [ "$(readlink "$AIP/acme.sh")" = "$STORE/config/acme.sh" ] && [ "$(readlink "$AIP/ssh_config")" = "$STORE/config/ssh_config" ] && [ "$(readlink "$AIP/nvim-acme.lua")" = "$STORE/config/nvim.lua" ] && [ "$(readlink "$HOME/.config/tmuxinator/acme.yml")" = "$STORE/config/tmuxinator/acme.yml" ] && grep -qxF "@~/Acme/.ai-private/CLAUDE.md" "$AIP/CLAUDE.md"'
+ok "install_opencode_json_skipped_inside_package" '[ ! -e "$DOT/opencode/dot-config/opencode/command/c2.json" ] && printf "%s\n" "$OUT" | grep -qi "opencode.*public package"'
+ok "install_sets_git_config" '[ "$(git -C "$DOT" config core.hooksPath)" = .githooks ] && [ "$(git -C "$DOT" config user.email)" = "123+dev@${GHDOM}" ]'
+
+inst_fixture; rm "$HOME/.config/opencode"; mkdir -p "$HOME/.config/opencode/command"
+inst
+ok "install_opencode_json_outside_package" '[ "$(readlink "$HOME/.config/opencode/command/c2.json")" = "$STORE/commands/c2.json" ]'
+
+inst_fixture; mkdir -p "$CLAUDE_HOME/skills/sk1"; echo mine >"$CLAUDE_HOME/skills/sk1/own.md"; mkdir -p "$AIP"; echo mine >"$AIP/ssh_config"
+inst
+ok "install_refuses_overwrite" '[ $RC -eq 1 ] && [ ! -L "$CLAUDE_HOME/skills/sk1" ] && [ -f "$CLAUDE_HOME/skills/sk1/own.md" ] && [ "$(cat "$AIP/ssh_config")" = mine ] && printf "%s\n" "$OUT" | grep -qi "exists" && [ "$(readlink "$AIP/acme.sh")" = "$STORE/config/acme.sh" ]'
+
+inst_fixture
+inst; s1=$(snapshot); rc1=$RC
+inst; s2=$(snapshot)
+ok "install_idempotent" '[ $rc1 -eq 0 ] && [ $RC -eq 0 ] && [ "$s1" = "$s2" ] && [ -n "$s1" ]'
+
+# a second org with the same destination name: first wins, no flapping
+inst_fixture; mkdir -p "$HOME/Beta/.ai-private/config" "$HOME/Beta/.ai-private/terms"; echo b >"$HOME/Beta/.ai-private/config/ssh_config"; echo '# Beta' >"$HOME/Beta/.ai-private/CLAUDE.md"
+printf 'acme %s\nbeta %s\n' "$STORE" "$HOME/Beta/.ai-private" >"$AIP/orgs"
+inst; a=$(readlink "$AIP/ssh_config"); inst
+ok "install_duplicate_dest_first_org_wins" '[ "$a" = "$STORE/config/ssh_config" ] && [ "$(readlink "$AIP/ssh_config")" = "$STORE/config/ssh_config" ] && printf "%s\n" "$OUT" | grep -qi "duplicate"'
+
+inst_fixture
+mkdir -p "$DOT/claude/dot-claude"
+echo '{"a":1,"p":["x"]}' >"$DOT/claude/dot-claude/settings.base.json"
+echo '{"a":2,"p":["y"]}' >"$AIP/settings.machine.json"
+echo '{"a":2,"p":["x","y"]}' >"$CLAUDE_HOME/settings.json"
+inst
+ok "install_renders_settings" '[ $RC -eq 0 ] && [ "$(jq -cS . "$CLAUDE_HOME/settings.json")" = "{\"a\":2,\"p\":[\"x\",\"y\"]}" ] && [ "$(ls "$CLAUDE_HOME"/settings.json.bak-* | wc -l | tr -d " ")" -eq 1 ] && [ "$(ls -l "$CLAUDE_HOME"/settings.json.bak-* | cut -c1-10)" = "-rw-------" ]'
+echo '{"a":2,"p":["x","y"],"enabledPlugins":{"z@m":true}}' >"$CLAUDE_HOME/settings.json"
+inst
+ok "install_absorbs_live_changes_before_render" '[ $RC -eq 0 ] && [ "$(jq -c .enabledPlugins "$AIP/settings.machine.json")" = "{\"z@m\":true}" ] && [ "$(jq -c .enabledPlugins "$CLAUDE_HOME/settings.json")" = "{\"z@m\":true}" ]'
+echo '{broken' >"$DOT/claude/dot-claude/settings.base.json"; cp "$CLAUDE_HOME/settings.json" "$tmp/live.keep"
+inst
+ok "install_render_failure_keeps_live" '[ $RC -ne 0 ] && cmp -s "$CLAUDE_HOME/settings.json" "$tmp/live.keep"'
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo '{}' >"$CLAUDE_HOME/settings.json.bak-2020010100000$i"; done
+echo '{"a":1,"p":["x"]}' >"$DOT/claude/dot-claude/settings.base.json"
+inst
+ok "install_keeps_last_10_backups" '[ "$(ls "$CLAUDE_HOME"/settings.json.bak-* | wc -l | tr -d " ")" -eq 10 ]'
+
+inst_fixture
+mkdir -p "$AIP/mcp"; echo secret >"$AIP/mcp/servers.json"; echo l >"$AIP/local.sh"; echo l >"$AIP/shell.sh"; echo l >"$AIP/nvim-local.lua"
+ln -s /etc/hosts "$AIP/foreign"; mkdir -p "$AIP/skills/mine"; echo m >"$AIP/skills/mine/SKILL.md"
+printf '# hand header\n\n@~/old/CLAUDE.md\n\n<!-- machine-local:start -->\n@~/Developer/browser-harness/SKILL.md\n<!-- machine-local:end -->\n' >"$AIP/CLAUDE.md"
+before=$(cd "$AIP" && shasum mcp/servers.json local.sh shell.sh nvim-local.lua skills/mine/SKILL.md)
+inst
+after=$(cd "$AIP" && shasum mcp/servers.json local.sh shell.sh nvim-local.lua skills/mine/SKILL.md)
+ok "install_preserves_unknown_entries" '[ $RC -eq 0 ] && [ "$before" = "$after" ] && [ "$(readlink "$AIP/foreign")" = /etc/hosts ] && [ -d "$AIP/skills/mine" ] && grep -qxF "@~/Developer/browser-harness/SKILL.md" "$AIP/CLAUDE.md" && ! grep -q "old/CLAUDE.md" "$AIP/CLAUDE.md" && grep -qxF "@~/Acme/.ai-private/CLAUDE.md" "$AIP/CLAUDE.md"'
+
+inst_fixture; mkdir -p "$HOME/Acme/code/apps"; mk_mem "$SLUG_O"; echo r >"$CLAUDE_HOME/projects/$SLUG_O/memory/r.md"
+inst
+ok "install_runs_route_memory_moves" '[ $RC -eq 0 ] && [ -f "$STORE/memory/Acme-code-apps/r.md" ] && [ "$(asm "$HOME/Acme/code/apps")" = "$STORE/memory/Acme-code-apps" ]'
+
+inst_fixture; git -C "$DOT" config user.email keep-me
+AI_MEMORY_GH=/nonexistent/gh inst
+ok "install_no_gh_skips_email" '[ $RC -eq 0 ] && [ "$(git -C "$DOT" config user.email)" = keep-me ] && printf "%s\n" "$OUT" | grep -qi "user.email"'
+
+OUT=$(env PATH=/nonexistent /bin/bash "$INST" 2>&1); RC=$?
+ok "install_requires_jq" '[ $RC -eq 2 ] && printf "%s\n" "$OUT" | grep -qi jq'
+
+# ---------------------------------------------------------------- hooks (settings.base.json)
+ok "settings_base_valid_hooks_block" 'jq -e ".hooks.SessionStart[0].hooks[0].timeout == 15 and .hooks.PreToolUse[0].hooks[0].timeout == 5 and (.hooks.PreToolUse[0].matcher == \"Write|Edit|MultiEdit|NotebookEdit|Bash\") and .env.CLAUDE_CODE_DISABLE_ORG_MEMORY == \"1\" and (.permissions.allow | index(\"Edit(~/.dotfiles/**)\"))" "$BASE_REAL" >/dev/null && ! grep -q "/Users/" "$BASE_REAL" && [ "$(jq -S "keys" "$BASE_REAL" | tr -d " \n")" = "[\"env\",\"hooks\",\"permissions\"]" ]'
+HG=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$BASE_REAL")
+HS_=$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$BASE_REAL")
+reset; rm -rf "$HOME/Scripts"
+OUT=$(printf '{}' | sh -c "$HG" 2>&1); RC=$?; g1=$RC; o1=$OUT
+OUT=$(printf '{}' | sh -c "$HS_" 2>&1); RC=$?
+ok "hook_wrapper_tool_missing" '[ $g1 -eq 0 ] && printf "%s\n" "$o1" | grep -qi "ai-memory missing" && [ $RC -eq 0 ] && printf "%s\n" "$OUT" | grep -qi "ai-memory missing"'
+mkdir -p "$HOME/Scripts"; ln -s "$here" "$HOME/Scripts/ai-memory"
+OUT=$(gj Write "$PERS/memory/x/m.md" "deploy AcmeCorp" | sh -c "$HG" 2>&1); RC=$?
+ok "hook_wrapper_runs_tool_guard" '[ $RC -eq 2 ] && printf "%s\n" "$OUT" | grep -q "looks like acme content"'
+mkdir -p "$HOME/Acme/code/apps"
+OUT=$(printf '{"cwd":"%s"}' "$HOME/Acme/code/apps" | sh -c "$HS_" 2>&1); RC=$?
+ok "hook_wrapper_runs_session_start" '[ $RC -eq 0 ] && [ "$(asm "$HOME/Acme/code/apps")" = "$STORE/memory/Acme-code-apps" ]'
+rm -rf "$HOME/Scripts"
 
 # ---------------------------------------------------------------- usage
 run bogus

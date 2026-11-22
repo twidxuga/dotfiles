@@ -19,8 +19,8 @@ warn() { echo "ai-memory: $*" >&2; }
 usage() {
   cat >&2 <<'EOF'
 usage: ai-memory <command> [args]
-  orgs | classify <dir-or-slug> | relslug <slug> | terms [--plain|--regex]
-  check FILE... | link [--dry-run] [--quiet] [--cwd DIR | --cwd-from-stdin]
+  orgs | classify <dir-or-slug> | relslug <slug> | slug <path> | terms [--plain|--regex]
+  check FILE... | route [--dry-run] [--quiet] [--cwd DIR | --cwd-from-stdin]   (link = route)
   guard | lint [--quiet] | session-start
   scan [--staged|--range A..B|--push-stdin|--all|--history] [--repo DIR]
   settings absorb [--public KEY] | settings render
@@ -37,7 +37,8 @@ trap cleanup EXIT
 # ------------------------------------------------------------------ helpers
 lc() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
 cap() { local f; f=$(printf '%s' "${1%"${1#?}"}" | tr 'a-z' 'A-Z'); printf '%s%s' "$f" "${1#?}"; }
-enc() { printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g'; }
+enc() { local v=$1; printf '%s' "${v//[^A-Za-z0-9]/-}"; }
+encv() { ENC=${1//[^A-Za-z0-9]/-}; }   # no subshell: used in the slug walk
 esc_ere() { printf '%s' "$1" | sed 's/[][\.*^$+?(){}|]/\\&/g'; }
 expand() { case $1 in '~') printf '%s' "$HOME";; '~/'*) printf '%s/%s' "$HOME" "${1#\~/}";; *) printf '%s' "$1";; esac; }
 short() { case $1 in "$HOME"/*) printf '~/%s' "${1#"$HOME"/}";; *) printf '%s' "$1";; esac; }
@@ -364,36 +365,66 @@ merge_dir() { # src dst personal(0|1)
   done
 }
 
-link_one() { # slug
-  local slug=$1 cls rel root tgt m cur tc left
-  if ! cls=$(classify_slug "$slug"); then say "unknown: $slug is outside every known home, left untouched"; return 0; fi
-  rel=$(relslug "$slug")
-  if [ "$cls" = personal ]; then root=$PERSONAL; else root=$(org_store "$cls"); fi
-  if [ ! -d "$root" ]; then say "store missing for $slug: $(short "$root")"; return 0; fi
-  tgt=$root/memory/$rel
-  m=$CLAUDE_HOME/projects/$slug/memory
-  if [ -L "$m" ]; then
-    cur=$(canon "$m"); tc=$(canon "$tgt")
-    [ "$cur" = "$tc" ] && return 0
-    say "wrong-link: $slug points elsewhere (expected $(short "$tgt")), left untouched"
-    return 0
+# Claude's project slug: every non-alphanumeric char becomes '-'; over 200 chars it is cut
+# at 200 and '-<base36 of |Java-style int32 string hash|>' is appended (algorithm read from
+# the 2.1.330 binary). Non-ASCII paths are not hashed here (returns 1).
+b36hash() {
+  [ -z "$(printf '%s' "$1" | LC_ALL=C tr -d ' -~')" ] || return 1
+  printf '%s' "$1" | LC_ALL=C awk 'BEGIN { for (i = 32; i < 127; i++) ord[sprintf("%c", i)] = i }
+    { e = 0; for (i = 1; i <= length($0); i++) e = (e * 31 + ord[substr($0, i, 1)]) % 4294967296
+      if (e >= 2147483648) e -= 4294967296
+      if (e < 0) e = -e
+      d = "0123456789abcdefghijklmnopqrstuvwxyz"; r = ""
+      if (e == 0) r = "0"
+      while (e > 0) { r = substr(d, e % 36 + 1, 1) r; e = int(e / 36) }
+      print r }'
+}
+
+slug_of() { # raw path -> slug
+  local s h
+  encv "$1"; s=$ENC
+  if [ "${#s}" -le 200 ]; then printf '%s\n' "$s"; return 0; fi
+  h=$(b36hash "$1") || return 1
+  printf '%s-%s\n' "${s:0:200}" "$h"
+}
+
+cmd_slug() { [ $# -eq 1 ] || usage; slug_of "$1"; }
+
+# could the dir be on the way to the dir that encodes to the slug? (encoded prefixes only)
+slug_on_path() { # dir slug
+  local es b
+  encv "$1"; es=$ENC
+  if [ "${#2}" -gt 200 ]; then
+    b=${2:0:200}
+    case $es in "$b"*) return 0;; esac
+    case $b in "$es"|"$es"-*) return 0;; esac
+    return 1
   fi
-  if [ ! -e "$m" ]; then
-    if [ "$DRY" = 1 ]; then say "would link $slug -> $(short "$tgt")"; return 0; fi
-    mkdir -p "$tgt" "$CLAUDE_HOME/projects/$slug" && ln -sfn "$tgt" "$m" && say "linked $slug -> $(short "$tgt")"
-    return 0
-  fi
-  [ -d "$m" ] || { say "$slug: memory is not a directory, left untouched"; return 0; }
-  if [ "$DRY" = 1 ]; then
-    say "would merge $(find "$m" -type f | wc -l | tr -d ' ') file(s) of $slug into $(short "$tgt") and link"; return 0
-  fi
-  if [ "$cls" = personal ]; then merge_dir "$m" "$tgt" 1; else merge_dir "$m" "$tgt" 0; fi
-  left=$(ls -A "$m" 2>/dev/null)
-  if [ -n "$left" ]; then
-    say "$slug: $(ncount "$left") dotfile entr(ies) remain, memory dir not linked"
-    return 0
-  fi
-  rmdir "$m" && ln -sfn "$tgt" "$m" && say "linked $slug -> $(short "$tgt") (merged)"
+  case $2 in "$es"|"$es"-*) return 0;; esac
+  return 1
+}
+
+slug_walk() { # dir slug depth : prints the existing dir whose slug matches
+  local d=$1 s=$2 n=$3 e
+  [ "$n" -gt 14 ] && return 1
+  for e in "$d"/* "$d"/.[!.]*; do
+    [ -d "$e" ] || continue
+    case ${e##*/} in node_modules|.git) continue;; esac
+    slug_on_path "$e" "$s" || continue
+    if [ "$(slug_of "$e")" = "$s" ]; then printf '%s\n' "$e"; return 0; fi
+    slug_walk "$e" "$s" $((n+1)) && return 0
+  done
+  return 1
+}
+
+map_slug() { # slug -> an existing dir that encodes to it (never decodes the slug)
+  local s=$1 b
+  for b in "$HOME" "$HOMEC"; do
+    slug_on_path "$b" "$s" || continue
+    if [ "$(slug_of "$b")" = "$s" ]; then printf '%s\n' "$b"; return 0; fi
+    slug_walk "$b" "$s" 0 && return 0
+  done
+  return 1
 }
 
 repo_root() {
@@ -406,20 +437,173 @@ repo_root() {
   printf '%s\n' "$cwd"
 }
 
-do_link() { # cwd (may be empty)
-  local cwd=$1 m slug root list=$TMP/slugs.list
-  : >"$list"
+# every project root route knows: existing default memory dirs, the cwd and the stores' paths.list roots.
+# roots.tsv: root <tab> source slug (empty when none); unknown.list: slugs that map to no existing dir
+collect_roots() { # cwd (may be empty)
+  local cwd=$1 m slug dir root store line g d
+  : >"$TMP/roots.tsv"; : >"$TMP/unknown.list"
   for m in "$CLAUDE_HOME"/projects/*/memory; do
     [ -e "$m" ] || [ -L "$m" ] || continue
-    basename "$(dirname "$m")" >>"$list"
+    slug=${m%/memory}; slug=${slug##*/}
+    if dir=$(map_slug "$slug") && root=$(repo_root "$dir"); then
+      printf '%s\t%s\n' "$root" "$slug" >>"$TMP/roots.tsv"
+    else
+      printf '%s\n' "$slug" >>"$TMP/unknown.list"
+    fi
   done
-  if [ -n "$cwd" ] && root=$(repo_root "$cwd"); then
-    slug=$(enc "$(canon "$root")")
-    grep -qxF -- "$slug" "$list" || printf '%s\n' "$slug" >>"$list"
+  if [ -n "$cwd" ] && root=$(repo_root "$cwd"); then printf '%s\t\n' "$root" >>"$TMP/roots.tsv"; fi
+  while IFS=$'\t' read -r _ _ store; do
+    [ -r "$store/paths.list" ] || continue
+    while read -r line || [ -n "$line" ]; do
+      case $line in ''|'#'*) continue;; esac
+      g=$(expand "$line"); g=${g%/}
+      ( IFS=; for d in $g; do [ -d "$d" ] && printf '%s\n' "$d"; done ) | while IFS= read -r d; do
+        root=$(repo_root "$d") && printf '%s\t\n' "$root" >>"$TMP/roots.tsv"
+      done
+    done <"$store/paths.list"
+  done <"$TMP/orgs.tsv"
+  sort -u "$TMP/roots.tsv" >"$TMP/roots.sorted"
+}
+
+# route_plan ROOT: sets R_CLS R_TGT R_SLUG R_SF R_STATE (ok|missing|differs|invalid); returns 1 when unroutable
+route_plan() {
+  local root=$1 sroot sreal rel cur
+  R_CLS=$(classify_dir "$root")
+  if [ "$R_CLS" = personal ]; then sroot=$PERSONAL; else sroot=$(org_store "$R_CLS"); fi
+  if [ ! -d "$sroot" ]; then R_WHY="store missing: $(short "$sroot")"; return 1; fi
+  sreal=$(cd -P "$sroot" && pwd -P) || return 1
+  R_SLUG=$(slug_of "$root") || { R_WHY="slug cannot be computed"; return 1; }
+  rel=$(relslug "$R_SLUG") || { R_WHY="outside every known home"; return 1; }
+  R_TGT=$sreal/memory/$rel
+  if [ "$root" = "$HOMEC" ]; then R_SF=$CLAUDE_HOME/settings.local.json; else R_SF=$root/.claude/settings.local.json; fi
+  R_STATE=missing
+  if [ -f "$R_SF" ]; then
+    if ! jq -e . "$R_SF" >/dev/null 2>&1; then R_STATE=invalid; return 0; fi
+    cur=$(jq -r '.autoMemoryDirectory // empty | strings' "$R_SF" 2>/dev/null)
+    if [ -z "$cur" ]; then R_STATE=missing
+    elif [ "$(canon "$cur")" = "$(canon "$R_TGT")" ]; then R_STATE=ok
+    else R_STATE=differs; fi
   fi
-  [ -s "$list" ] || return 0
+  return 0
+}
+
+route_backup() { # settings file, slug
+  local f=$1 slug=$2 d=$CLAUDE_HOME/ai-memory-backups old
+  mkdir -p "$d"
+  ( umask 077; cp "$f" "$d/$slug.settings.local.json.bak-$(date +%Y%m%d-%H%M%S)" )
+  ls -1t "$d/$slug.settings.local.json.bak-"* 2>/dev/null | sed -n '6,$p' | while IFS= read -r old; do rm -f "$old"; done
+}
+
+route_write_settings() { # uses R_SF R_TGT R_SLUG
+  local out=$TMP/sl.json
+  mkdir -p "$(dirname "$R_SF")" "$R_TGT" || return 1
+  if [ -f "$R_SF" ]; then
+    route_backup "$R_SF" "$R_SLUG"
+    jq --arg d "$R_TGT" '.autoMemoryDirectory = $d' "$R_SF" >"$out" || return 1
+  else
+    jq -n --arg d "$R_TGT" '{autoMemoryDirectory: $d}' >"$out" || return 1
+  fi
+  cat "$out" >"$R_SF"
+}
+
+# local-only ignore: <git common dir>/info/exclude (worktrees share it); only for a repo's own top dir
+EXCL=.claude/settings.local.json
+route_exclude() { # root dry -> add|ok|na
+  local root=$1 dry=$2 gc top x
+  [ "$R_SF" = "$root/.claude/settings.local.json" ] || { echo na; return 0; }
+  gc=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || { echo na; return 0; }
+  top=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null) && top=$(cd -P "$top" && pwd -P) || { echo na; return 0; }
+  [ "$top" = "$root" ] || { echo na; return 0; }
+  if git -C "$root" check-ignore -q -- "$EXCL" 2>/dev/null; then echo ok; return 0; fi
+  if [ "$dry" = 0 ]; then
+    x=$gc/info/exclude
+    mkdir -p "$gc/info"
+    if [ -s "$x" ] && [ -n "$(tail -c1 "$x")" ]; then echo >>"$x"; fi
+    grep -qxF "$EXCL" "$x" 2>/dev/null || echo "$EXCL" >>"$x"
+  fi
+  echo add
+}
+
+dir_files() { find "$1" \( -name '.*' -prune \) -o -type f -print; }
+
+# dry run, personal-class default dir: "<files diverted> <MEMORY.md files split>"
+count_diversions() {
+  local nf=0 nl=0 f
+  dir_files "$1" >"$TMP/cd.list"
+  [ -s "$TMP/cd.list" ] || { echo "0 0"; return 0; }
+  while IFS= read -r f; do
+    case $f in */MEMORY.md) nl=$((nl+1));; *) nf=$((nf+1));; esac
+  done <<EOF2
+$(match_list "$TMP/cd.list" | cut -f1 | cut -d: -f1 | sort -u)
+EOF2
+  echo "$nf $nl"
+}
+
+route_default_dir() { # slug: move the default dir's files into R_TGT
+  local slug=$1 m=$CLAUDE_HOME/projects/$1/memory n left pers=0 dv
+  [ "$R_CLS" = personal ] && pers=1
+  if [ -L "$m" ]; then
+    if [ "$(canon "$m")" = "$(canon "$R_TGT")" ]; then
+      if [ "$DRY" = 1 ]; then say "would remove legacy symlink of $slug"; else rm "$m" && say "removed legacy symlink of $slug"; fi
+    else
+      say "$slug: default memory is a symlink to somewhere else, left untouched"
+    fi
+    return 0
+  fi
+  [ -d "$m" ] || return 0
+  n=$(dir_files "$m" | wc -l | tr -d ' ')
+  if [ "$DRY" = 1 ]; then
+    if [ "$pers" = 1 ]; then dv=$(count_diversions "$m"); else dv="0 0"; fi
+    say "  would move $n file(s) from $slug (${dv% *} divert, ${dv#* } MEMORY.md split)"
+    return 0
+  fi
+  merge_dir "$m" "$R_TGT" "$pers"
+  left=$(ls -A "$m" 2>/dev/null)
+  if [ -n "$left" ]; then
+    say "$slug: $(ncount "$left") dotfile entr(ies) remain, default dir kept"
+    return 0
+  fi
+  rmdir "$m" && say "  moved $n file(s) from $slug"
+  return 0
+}
+
+route_root() { # root
+  local root=$1 srcs s ex verb
+  if ! route_plan "$root"; then
+    say "unknown: $(short "$root") ($R_WHY), left untouched"; return 0
+  fi
+  case $R_STATE in
+    invalid) say "$(short "$R_SF") is not valid JSON, left untouched"; return 0;;
+    differs) say "misrouted: $(short "$root") points elsewhere than $(short "$R_TGT"), left untouched"; return 0;;
+  esac
+  srcs=$( { printf '%s\n' "$R_SLUG"; awk -F'\t' -v r="$root" '$1==r && $2!=""{print $2}' "$TMP/roots.sorted"; } | awk '!s[$0]++')
+  ex=$(route_exclude "$root" "$DRY")
+  if [ "$DRY" = 1 ]; then
+    verb="would route"; [ "$R_STATE" = ok ] && verb="routed (ok)"
+    say "$verb $(short "$root") -> $(short "$R_TGT") [$R_CLS] settings:$R_STATE exclude:$ex"
+  else
+    if [ "$R_STATE" = missing ]; then
+      route_write_settings || { say "cannot write $(short "$R_SF")"; return 0; }
+      say "routed $(short "$root") -> $(short "$R_TGT") [$R_CLS]"
+    fi
+    [ "$ex" = add ] && say "excluded $EXCL in $(short "$root")/.git (local only)"
+  fi
+  while IFS= read -r s; do [ -n "$s" ] && route_default_dir "$s"; done <<EOF3
+$srcs
+EOF3
+  return 0
+}
+
+do_link() { # cwd (may be empty)
+  local cwd=$1 root slug
+  collect_roots "$cwd"
   if [ "$DRY" = 0 ] && ! lock_acquire; then return 0; fi
-  while IFS= read -r slug; do link_one "$slug"; done <"$list"
+  while IFS= read -r slug; do [ -n "$slug" ] && say "unknown: $slug maps to no existing directory, left untouched"; done <"$TMP/unknown.list"
+  while IFS= read -r root; do
+    [ -n "$root" ] && route_root "$root"
+  done <<EOF4
+$(cut -f1 "$TMP/roots.sorted" | awk '!s[$0]++')
+EOF4
   lock_release
   return 0
 }
@@ -604,7 +788,7 @@ EOF
 }
 
 do_lint() { # prints findings; returns count via FINDINGS
-  local name idx store d m slug cls rel root tgt l t abs f sub live rend cf
+  local name idx store d m slug root l t abs f sub live rend cf
   : >"$TMP/lint.notes"
   FINDINGS=0
   # org terms in personal store and the dotfiles tree
@@ -626,20 +810,22 @@ do_lint() { # prints findings; returns count via FINDINGS
   while IFS=$'\t' read -r idx name store; do
     for d in "$store"/memory/*/; do [ -d "$d" ] && index_check "${d%/}"; done
   done <"$TMP/orgs.tsv"
-  # unlinked or wrongly linked memory dirs
+  # default memory dirs still holding files (unrouted) and roots whose settings point elsewhere (misrouted)
   for m in "$CLAUDE_HOME"/projects/*/memory; do
     [ -e "$m" ] || [ -L "$m" ] || continue
     slug=$(basename "$(dirname "$m")")
-    cls=$(classify_slug "$slug") || continue
-    if [ "$cls" = personal ]; then root=$PERSONAL; else root=$(org_store "$cls"); fi
-    [ -d "$root" ] || continue
-    rel=$(relslug "$slug"); tgt=$root/memory/$rel
-    if [ -L "$m" ]; then
-      [ "$(canon "$m")" = "$(canon "$tgt")" ] || finding "wrong-link $slug"
-    else
-      finding "unlinked $slug"
+    if [ -L "$m" ]; then finding "legacy-link $slug"
+    elif [ -n "$(dir_files "$m" 2>/dev/null | head -1)" ]; then finding "unrouted $slug"
     fi
   done
+  collect_roots ""
+  while IFS= read -r root; do
+    [ -n "$root" ] || continue
+    route_plan "$root" || continue
+    [ "$R_STATE" = differs ] && finding "misrouted $(short "$root")"
+  done <<EOF5
+$(cut -f1 "$TMP/roots.sorted" | awk '!s[$0]++')
+EOF5
   # stowed paths: dangling links into the package, and files nobody owns
   if [ -d "$CLAUDE_HOME" ]; then
     find "$CLAUDE_HOME" -maxdepth 3 -path "$CLAUDE_HOME/projects" -prune -o -type l -print 2>/dev/null | while IFS= read -r l; do
@@ -946,7 +1132,7 @@ main() {
   local cmd=$1; shift
   case $cmd in
     -h|--help|help) usage;;
-    orgs|classify|relslug|terms|check|link|guard|lint|session-start|scan|settings) ;;
+    orgs|classify|relslug|slug|terms|check|link|route|guard|lint|session-start|scan|settings) ;;
     *) usage;;
   esac
   if ! command -v jq >/dev/null 2>&1; then
@@ -966,9 +1152,10 @@ main() {
     orgs) cmd_orgs "$@";;
     classify) cmd_classify "$@";;
     relslug) cmd_relslug "$@";;
+    slug) cmd_slug "$@";;
     terms) cmd_terms "$@";;
     check) cmd_check "$@";;
-    link) cmd_link "$@";;
+    link|route) cmd_link "$@";;
     guard) cmd_guard "$@";;
     lint) cmd_lint "$@";;
     session-start) cmd_session_start "$@";;

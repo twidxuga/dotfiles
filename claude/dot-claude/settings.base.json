@@ -1,0 +1,35 @@
+{
+  "env": {
+    "CLAUDE_CODE_DISABLE_ORG_MEMORY": "1"
+  },
+  "permissions": {
+    "allow": [
+      "Edit(~/.dotfiles/**)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 't=$HOME/Scripts/ai-memory/bin/ai-memory; [ -x \"$t\" ] || { echo \"ai-memory missing: run install\" >&2; exit 0; }; exec \"$t\" session-start'",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 't=$HOME/Scripts/ai-memory/bin/ai-memory; [ -x \"$t\" ] || { echo \"ai-memory missing: run install\" >&2; exit 0; }; exec \"$t\" guard'",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
