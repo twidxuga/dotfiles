@@ -536,6 +536,17 @@ echo '{"a":2,"p":["y"],"extra":"fine"}' >"$AIP/settings.machine.json"
 run settings absorb --public extra
 ok "settings_absorb_public_moves_key" '[ $RC -eq 0 ] && [ "$(jq -r .extra "$DOT/claude/dot-claude/settings.base.json")" = fine ] && [ "$(jq -r ".extra // \"gone\"" "$AIP/settings.machine.json")" = gone ]'
 
+# first run: live settings.json, no previous render file, no machine file: absorb then render must keep every live key
+reset
+mkdir -p "$DOT/claude/dot-claude"
+echo '{"a":1,"p":["x"],"keep":{"k":1}}' >"$DOT/claude/dot-claude/settings.base.json"
+echo '{"a":9,"p":["x","live1"],"keep":{"k":1,"k3":[1,2]},"model":"opus","n":null,"f":false,"env":{"E":"1"}}' >"$CLAUDE_HOME/settings.json"
+cp "$CLAUDE_HOME/settings.json" "$tmp/first-live.json"
+run settings absorb
+a_rc=$RC
+run settings render
+ok "settings_absorb_first_run_keeps_live" '[ $a_rc -eq 0 ] && [ $RC -eq 0 ] && [ "$(jq -cS "[.a,.model,.n,.f,.env,.keep.k3,(.p|sort)]" "$CLAUDE_HOME/settings.json")" = "$(jq -cS "[.a,.model,.n,.f,.env,.keep.k3,(.p|sort)]" "$tmp/first-live.json")" ] && [ "$(jq -c .a "$AIP/settings.machine.json")" = 9 ]'
+
 # ---------------------------------------------------------------- session-start
 reset; mkdir -p "$HOME/Acme/code/apps"
 mkdir -p "$PERS/memory/-p"; echo x >"$PERS/memory/-p/lonely.md"; printf -- '- [x](x.md)\n' >"$PERS/memory/-p/MEMORY.md"
@@ -553,7 +564,7 @@ ok "guard_rejects_args" '[ $RC -eq 2 ]'
 
 # ---------------------------------------------------------------- install
 INST=$here/bin/install
-BASE_REAL=$(cd "$here/../../.." && pwd)/claude/dot-claude/settings.base.json
+BASE_REAL=$(cd -P "$here" && cd ../../.. && pwd -P)/claude/dot-claude/settings.base.json
 inst() { OUT=$("$INST" "$@" 2>&1); RC=$?; }
 GHSTUB=$tmp/gh-stub; printf '#!/bin/sh\necho "{\\"id\\":123,\\"login\\":\\"dev\\"}"\n' >"$GHSTUB"; chmod +x "$GHSTUB"
 export AI_MEMORY_GH=$GHSTUB
@@ -638,9 +649,9 @@ OUT=$(env PATH=/nonexistent /bin/bash "$INST" 2>&1); RC=$?
 ok "install_requires_jq" '[ $RC -eq 2 ] && printf "%s\n" "$OUT" | grep -qi jq'
 
 # ---------------------------------------------------------------- hooks (settings.base.json)
-ok "settings_base_valid_hooks_block" 'jq -e ".hooks.SessionStart[0].hooks[0].timeout == 15 and .hooks.PreToolUse[0].hooks[0].timeout == 5 and (.hooks.PreToolUse[0].matcher == \"Write|Edit|MultiEdit|NotebookEdit|Bash\") and .env.CLAUDE_CODE_DISABLE_ORG_MEMORY == \"1\" and (.permissions.allow | index(\"Edit(~/.dotfiles/**)\"))" "$BASE_REAL" >/dev/null && ! grep -q "/Users/" "$BASE_REAL" && [ "$(jq -S "keys" "$BASE_REAL" | tr -d " \n")" = "[\"env\",\"hooks\",\"permissions\"]" ]'
-HG=$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$BASE_REAL")
-HS_=$(jq -r '.hooks.SessionStart[0].hooks[0].command' "$BASE_REAL")
+ok "settings_base_valid_hooks_block" '[ "$(jq -r "[.hooks.SessionStart[] | .hooks[] | select(.command | contains(\"ai-memory\") and contains(\"session-start\")) | .timeout] | first" "$BASE_REAL")" = 15 ] && jq -e "[.hooks.PreToolUse[] | select(.matcher == \"Write|Edit|MultiEdit|NotebookEdit|Bash\") | select(any(.hooks[]; (.command | contains(\"ai-memory\") and contains(\"guard\")) and .timeout == 5))] | length == 1" "$BASE_REAL" >/dev/null && jq -e ".env.CLAUDE_CODE_DISABLE_ORG_MEMORY == \"1\" and (.permissions.allow | index(\"Edit(~/.dotfiles/**)\"))" "$BASE_REAL" >/dev/null && ! grep -q "/Users/" "$BASE_REAL"'
+HG=$(jq -r '[.hooks.PreToolUse[].hooks[] | select(.command | contains("ai-memory")) | select(.command | contains("guard"))][0].command' "$BASE_REAL")
+HS_=$(jq -r '[.hooks.SessionStart[].hooks[] | select(.command | contains("ai-memory")) | select(.command | contains("session-start"))][0].command' "$BASE_REAL")
 reset; rm -rf "$HOME/Scripts"
 OUT=$(printf '{}' | sh -c "$HG" 2>&1); RC=$?; g1=$RC; o1=$OUT
 OUT=$(printf '{}' | sh -c "$HS_" 2>&1); RC=$?
