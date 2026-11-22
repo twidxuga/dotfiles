@@ -1,1 +1,1 @@
-/Users/rs/Developer/browser-harness/SKILL.md
+../../../../../../Developer/browser-harness/SKILL.md
