@@ -20,7 +20,7 @@ usage() {
   cat >&2 <<'EOF'
 usage: ai-memory <command> [args]
   orgs | classify <dir-or-slug> | relslug <slug> | slug <path> | terms [--plain|--regex]
-  check FILE... | route [--dry-run] [--quiet] [--cwd DIR | --cwd-from-stdin]   (link = route)
+  check FILE... | route [--dry-run] [--quiet] [--fix-tracked] [--cwd DIR | --cwd-from-stdin]   (link = route)
   guard | lint [--quiet] | session-start
   scan [--staged|--range A..B|--push-stdin|--all|--history] [--repo DIR]
   settings absorb [--public KEY] | settings render
@@ -285,7 +285,7 @@ lock_acquire() {
 lock_release() { [ "$LOCK_HELD" = 1 ] && rm -rf "$CLAUDE_HOME/.ai-memory.lock"; LOCK_HELD=0; return 0; }
 
 # ------------------------------------------------------------------ link
-QUIET=0 DRY=0
+QUIET=0 DRY=0 FIXT=0
 say() { [ "$QUIET" = 1 ] || printf '%s\n' "$*"; }
 
 host_tag() { hostname -s 2>/dev/null || uname -n; }
@@ -465,7 +465,34 @@ collect_roots() { # cwd (may be empty)
   sort -u "$TMP/roots.tsv" >"$TMP/roots.sorted"
 }
 
-# route_plan ROOT: sets R_CLS R_TGT R_SLUG R_SF R_STATE (ok|missing|differs|invalid); returns 1 when unroutable
+# tracked settings: a repo that commits .claude/settings.local.json must never get it modified by route
+# (it would carry a user-specific path). Such an org root uses mirror mode instead of autoMemoryDirectory.
+tracked_settings() { # root -> 0 when the root's repo tracks any .claude/settings.local.json
+  local root=$1 sf d
+  if [ "$root" = "$HOMEC" ]; then sf=$CLAUDE_HOME/settings.local.json; else sf=$root/.claude/settings.local.json; fi
+  git -C "$root" rev-parse --git-dir >/dev/null 2>&1 &&
+    [ -n "$(git -C "$root" ls-files -- ':(glob)**/.claude/settings.local.json' 2>/dev/null | head -1)" ] && return 0
+  d=$(dirname "$sf")
+  [ -d "$d" ] && git -C "$d" ls-files --error-unmatch -- "$(basename "$sf")" >/dev/null 2>&1
+}
+
+in_store_path() { # a value under the personal store or any org store
+  local p c st
+  p=$(canon "$(expand "$1")")
+  c=$(canon "$PERSONAL"); under "$p" "$c" && return 0
+  while IFS=$'\t' read -r _ _ st; do under "$p" "$(canon "$st")" && return 0; done <"$TMP/orgs.tsv"
+  return 1
+}
+
+# a default memory dir (by slug) that belongs to an org root in mirror mode
+mirror_slug() { # slug
+  local dir root
+  dir=$(map_slug "$1") && root=$(repo_root "$dir") || return 1
+  [ "$(classify_dir "$root")" = personal ] && return 1
+  tracked_settings "$root"
+}
+
+# route_plan ROOT: sets R_CLS R_TGT R_SLUG R_SF R_STATE (ok|missing|differs|invalid) R_TRK R_TRKMOD; returns 1 when unroutable
 route_plan() {
   local root=$1 sroot sreal rel cur
   R_CLS=$(classify_dir "$root")
@@ -476,10 +503,12 @@ route_plan() {
   rel=$(relslug "$R_SLUG") || { R_WHY="outside every known home"; return 1; }
   R_TGT=$sreal/memory/$rel
   if [ "$root" = "$HOMEC" ]; then R_SF=$CLAUDE_HOME/settings.local.json; else R_SF=$root/.claude/settings.local.json; fi
-  R_STATE=missing
+  R_STATE=missing R_TRK=0 R_TRKMOD=0
+  tracked_settings "$root" && R_TRK=1
   if [ -f "$R_SF" ]; then
     if ! jq -e . "$R_SF" >/dev/null 2>&1; then R_STATE=invalid; return 0; fi
     cur=$(jq -r '.autoMemoryDirectory // empty | strings' "$R_SF" 2>/dev/null)
+    [ "$R_TRK" = 1 ] && [ -n "$cur" ] && in_store_path "$cur" && R_TRKMOD=1
     if [ -z "$cur" ]; then R_STATE=missing
     elif [ "$(canon "$cur")" = "$(canon "$R_TGT")" ]; then R_STATE=ok
     else R_STATE=differs; fi
@@ -567,16 +596,69 @@ route_default_dir() { # slug: move the default dir's files into R_TGT
   return 0
 }
 
+# mirror mode: copy new/changed files one way, default dir -> R_TGT (cp -p). Never deletes on either side;
+# on a difference the default dir wins (the store is a git repo, history keeps the old version).
+mirror_dir() { # slug -> prints "<n copied>"
+  local m=$CLAUDE_HOME/projects/$1/memory f rel n=0
+  [ -d "$m" ] && [ ! -L "$m" ] || { echo 0; return 0; }
+  dir_files "$m" >"$TMP/mir.list"
+  while IFS= read -r f; do
+    rel=${f#"$m"/}
+    cmp -s "$f" "$R_TGT/$rel" 2>/dev/null && continue
+    n=$((n+1))
+    [ "$DRY" = 1 ] && continue
+    mkdir -p "$(dirname "$R_TGT/$rel")" && cp -p "$f" "$R_TGT/$rel" || n=$((n-1))
+  done <"$TMP/mir.list"
+  echo "$n"
+}
+
+route_mirror() { # root srcs
+  local root=$1 srcs=$2 s n tot=0
+  if [ "$R_TRKMOD" = 1 ]; then
+    if [ "$FIXT" = 1 ]; then
+      if [ "$DRY" = 1 ]; then say "would remove autoMemoryDirectory from tracked $(short "$R_SF")"
+      else
+        route_backup "$R_SF" "$R_SLUG"
+        if jq 'del(.autoMemoryDirectory)' "$R_SF" >"$TMP/fix.json"; then
+          cat "$TMP/fix.json" >"$R_SF"; say "removed autoMemoryDirectory from tracked $(short "$R_SF")"
+        else say "cannot edit $(short "$R_SF")"; return 0; fi
+      fi
+    else
+      say "tracked-settings-modified: $(short "$R_SF") holds autoMemoryDirectory (tracked file, left untouched; run route --fix-tracked)"
+      return 0
+    fi
+  fi
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    n=$(mirror_dir "$s"); tot=$((tot+n))
+  done <<EOF6
+$srcs
+EOF6
+  if [ "$DRY" = 1 ]; then
+    say "would mirror $(short "$root") -> $(short "$R_TGT") [$R_CLS] settings:tracked ($tot file(s) to copy)"
+  elif [ "$tot" -gt 0 ]; then
+    say "mirrored $tot file(s) $(short "$root") -> $(short "$R_TGT") [$R_CLS]"
+  fi
+}
+
 route_root() { # root
   local root=$1 srcs s ex verb
   if ! route_plan "$root"; then
     say "unknown: $(short "$root") ($R_WHY), left untouched"; return 0
   fi
+  srcs=$( { printf '%s\n' "$R_SLUG"; awk -F'\t' -v r="$root" '$1==r && $2!=""{print $2}' "$TMP/roots.sorted"; } | awk '!s[$0]++')
+  if [ "$R_TRK" = 1 ]; then
+    if [ "$R_CLS" = personal ]; then
+      say "tracked settings: $(short "$root") commits $EXCL, personal root left untouched (no mirror)"
+    else
+      route_mirror "$root" "$srcs"
+    fi
+    return 0
+  fi
   case $R_STATE in
     invalid) say "$(short "$R_SF") is not valid JSON, left untouched"; return 0;;
     differs) say "misrouted: $(short "$root") points elsewhere than $(short "$R_TGT"), left untouched"; return 0;;
   esac
-  srcs=$( { printf '%s\n' "$R_SLUG"; awk -F'\t' -v r="$root" '$1==r && $2!=""{print $2}' "$TMP/roots.sorted"; } | awk '!s[$0]++')
   ex=$(route_exclude "$root" "$DRY")
   if [ "$DRY" = 1 ]; then
     verb="would route"; [ "$R_STATE" = ok ] && verb="routed (ok)"
@@ -609,11 +691,12 @@ EOF4
 }
 
 cmd_link() {
-  local cwd='' from_stdin=0
+  local cwd="" from_stdin=0
   while [ $# -gt 0 ]; do
     case $1 in
       --dry-run) DRY=1;;
       --quiet) QUIET=1;;
+      --fix-tracked) FIXT=1;;
       --cwd) [ $# -ge 2 ] || usage; cwd=$2; shift;;
       --cwd-from-stdin) from_stdin=1;;
       *) usage;;
@@ -704,7 +787,7 @@ cmd_guard() {
 
 # is the (raw, canonical) path under a guarded root?
 guarded_path() {
-  local p=$1 pc=$2 root rc ch
+  local p=$1 pc=$2 root rc ch s
   for root in "$PERSONAL" "$DOTFILES"; do
     rc=$(canon "$root")
     under "$pc" "$rc" && return 0
@@ -712,7 +795,11 @@ guarded_path() {
   done
   ch=$(canon "$CLAUDE_HOME")
   # a projects/*/memory path that is still itself (not resolved into a store) is unlinked
-  case $pc in "$ch"/projects/*/memory|"$ch"/projects/*/memory/*) return 0;; esac
+  case $pc in "$ch"/projects/*/memory|"$ch"/projects/*/memory/*)
+    # the default dir of an org root in mirror mode counts as an org store path
+    s=${pc#"$ch"/projects/}; mirror_slug "${s%%/*}" && return 1
+    return 0;;
+  esac
   return 1
 }
 
@@ -726,6 +813,7 @@ guarded_command() {
   done
   grep -o 'projects/[^/ "'"'"']*/memory' "$TMP/cmd.txt" | sort -u | while IFS= read -r s; do
     slug=${s#projects/}; slug=${slug%/memory}
+    mirror_slug "$slug" && continue
     # linked into an org store: not guarded; anything else is
     if [ -L "$CLAUDE_HOME/projects/$slug/memory" ]; then
       local t; t=$(canon "$CLAUDE_HOME/projects/$slug/memory")
@@ -810,19 +898,31 @@ do_lint() { # prints findings; returns count via FINDINGS
   while IFS=$'\t' read -r idx name store; do
     for d in "$store"/memory/*/; do [ -d "$d" ] && index_check "${d%/}"; done
   done <"$TMP/orgs.tsv"
-  # default memory dirs still holding files (unrouted) and roots whose settings point elsewhere (misrouted)
+  # default memory dirs still holding files (unrouted) and roots whose settings point elsewhere (misrouted).
+  # Mirror roots (repo tracks settings.local.json) keep their default dir by design: never unrouted.
+  # lint does not compare mirrors with the store: route at SessionStart keeps them fresh.
+  collect_roots ""
+  : >"$TMP/mirror.slugs"
+  while IFS= read -r root; do
+    [ -n "$root" ] || continue
+    route_plan "$root" || continue
+    [ "$R_TRK" = 1 ] && [ "$R_CLS" != personal ] && { printf '%s\n' "$R_SLUG"; awk -F'\t' -v r="$root" '$1==r && $2!=""{print $2}' "$TMP/roots.sorted"; } >>"$TMP/mirror.slugs"
+  done <<EOF7
+$(cut -f1 "$TMP/roots.sorted" | awk '!s[$0]++')
+EOF7
   for m in "$CLAUDE_HOME"/projects/*/memory; do
     [ -e "$m" ] || [ -L "$m" ] || continue
     slug=$(basename "$(dirname "$m")")
     if [ -L "$m" ]; then finding "legacy-link $slug"
+    elif grep -qxF -- "$slug" "$TMP/mirror.slugs"; then :
     elif [ -n "$(dir_files "$m" 2>/dev/null | head -1)" ]; then finding "unrouted $slug"
     fi
   done
-  collect_roots ""
   while IFS= read -r root; do
     [ -n "$root" ] || continue
     route_plan "$root" || continue
-    [ "$R_STATE" = differs ] && finding "misrouted $(short "$root")"
+    [ "$R_STATE" = differs ] && [ "$R_TRK" = 0 ] && finding "misrouted $(short "$root")"
+    [ "$R_TRKMOD" = 1 ] && finding "tracked-settings-modified $(short "$root")"
   done <<EOF5
 $(cut -f1 "$TMP/roots.sorted" | awk '!s[$0]++')
 EOF5
@@ -1149,16 +1249,16 @@ main() {
   load_orgs
   build_rules
   case $cmd in
-    orgs) cmd_orgs "$@";;
+    orgs) [ $# -eq 0 ] || usage; cmd_orgs;;
     classify) cmd_classify "$@";;
     relslug) cmd_relslug "$@";;
     slug) cmd_slug "$@";;
     terms) cmd_terms "$@";;
     check) cmd_check "$@";;
     link|route) cmd_link "$@";;
-    guard) cmd_guard "$@";;
+    guard) [ $# -eq 0 ] || usage; cmd_guard;;
     lint) cmd_lint "$@";;
-    session-start) cmd_session_start "$@";;
+    session-start) [ $# -eq 0 ] || usage; cmd_session_start;;
     scan) cmd_scan "$@";;
     settings) cmd_settings "$@";;
   esac

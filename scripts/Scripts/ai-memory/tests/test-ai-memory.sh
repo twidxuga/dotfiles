@@ -242,6 +242,53 @@ mk_mem "${ls1%-*}-zzzzzz"; echo l >"$CLAUDE_HOME/projects/${ls1%-*}-zzzzzz/memor
 run route
 ok "route_long_slug_maps_and_bad_hash_unknown" '[ $RC -eq 0 ] && [ -n "$(asm "$LONG")" ] && [ ! -e "$CLAUDE_HOME/projects/$ls1/memory" ] && [ -f "$CLAUDE_HOME/projects/${ls1%-*}-zzzzzz/memory/l.md" ] && printf "%s\n" "$OUT" | grep -q "unknown.*zzzzzz"'
 
+# ---------------------------------------------------------------- mirror mode (repo tracks settings.local.json)
+TS='{"permissions":{"allow":["Bash(ls)"]}}'
+mk_tracked() { # repo dir, settings json
+  mkdir -p "$1/.claude"; printf '%s\n' "$2" >"$1/.claude/settings.local.json"
+  git -C "$1" init -q 2>/dev/null; git -C "$1" add .claude/settings.local.json; git -C "$1" commit -qm init
+}
+A=$HOME/Acme/code/apps; TG=$STORE/memory/Acme-code-apps
+reset; mkdir -p "$A"; mk_tracked "$A" "$TS"; mk_mem "$SLUG_O"
+echo a >"$CLAUDE_HOME/projects/$SLUG_O/memory/a.md"
+before=$(cat "$A/.claude/settings.local.json")
+run route
+ok "route_tracked_settings_not_written" '[ $RC -eq 0 ] && [ "$(cat "$A/.claude/settings.local.json")" = "$before" ] && [ -z "$(git -C "$A" status --porcelain)" ] && ! grep -qF "settings.local.json" "$A/.git/info/exclude" && [ ! -d "$CLAUDE_HOME/ai-memory-backups" ]'
+ok "route_tracked_settings_mirrors_to_store" '[ -f "$TG/a.md" ] && [ -f "$CLAUDE_HOME/projects/$SLUG_O/memory/a.md" ] && [ ! -L "$CLAUDE_HOME/projects/$SLUG_O/memory" ] && printf "%s\n" "$OUT" | grep -qi "mirror"'
+run route
+ok "route_mirror_idempotent_quiet" '[ $RC -eq 0 ] && [ -z "$OUT" ]'
+# one way: store-only files stay, default dir wins on conflict, deletions never propagate
+D=$CLAUDE_HOME/projects/$SLUG_O/memory
+echo only-store >"$TG/s.md"; echo new-default >"$D/a.md"; echo b >"$D/b.md"
+run route
+ok "route_mirror_is_one_way_no_deletes" '[ "$(cat "$TG/a.md")" = new-default ] && [ -f "$TG/b.md" ] && [ "$(cat "$TG/s.md")" = only-store ] && [ ! -e "$D/s.md" ]'
+rm "$D/b.md"; run route
+ok "route_mirror_never_deletes_store" '[ -f "$TG/b.md" ] && [ -f "$TG/a.md" ]'
+# a tracked settings file anywhere in the repo makes it a mirror root too
+reset; mkdir -p "$A"; mk_tracked "$A" "{}"; git -C "$A" rm -q --cached .claude/settings.local.json; rm "$A/.claude/settings.local.json"
+mkdir -p "$A/sub/.claude"; echo '{}' >"$A/sub/.claude/settings.local.json"; git -C "$A" add sub; git -C "$A" commit -qm sub
+mk_mem "$SLUG_O"; echo a >"$CLAUDE_HOME/projects/$SLUG_O/memory/a.md"
+run route
+ok "route_tracked_nested_settings_mirrors" '[ ! -e "$A/.claude/settings.local.json" ] && [ -f "$TG/a.md" ]'
+# personal root: reported, left alone, no mirror into the kb
+reset; mkdir -p "$HOME/Developer/foo"; mk_tracked "$HOME/Developer/foo" "$TS"; mk_mem "$SLUG_P"; echo a >"$M/a.md"
+run route
+ok "route_tracked_personal_root_reported" '[ $RC -eq 0 ] && printf "%s\n" "$OUT" | grep -qi "tracked.*Developer/foo\|Developer/foo.*tracked" && [ "$(cat "$HOME/Developer/foo/.claude/settings.local.json")" = "$TS" ] && [ -f "$M/a.md" ] && [ -z "$(find "$RP/memory" -type f 2>/dev/null)" ]'
+# earlier route wrote the key into a tracked file: report, never auto-revert; --fix-tracked removes that key only
+reset; mkdir -p "$A"; mk_tracked "$A" "{\"permissions\":{\"allow\":[\"Bash(ls)\"]},\"autoMemoryDirectory\":\"$TG\"}"
+mk_mem "$SLUG_O"; echo a >"$CLAUDE_HOME/projects/$SLUG_O/memory/a.md"
+before=$(cat "$A/.claude/settings.local.json")
+run route
+ok "route_tracked_modified_reported_not_reverted" '[ "$(cat "$A/.claude/settings.local.json")" = "$before" ] && printf "%s\n" "$OUT" | grep -q "tracked-settings-modified"'
+run lint
+ok "lint_tracked_settings_modified" '[ $RC -eq 1 ] && printf "%s\n" "$OUT" | grep -q "^tracked-settings-modified .*Acme/code/apps" && ! printf "%s\n" "$OUT" | grep -q "^unrouted\|^misrouted"'
+run route --dry-run --fix-tracked
+ok "route_fix_tracked_dry_run_no_write" '[ "$(cat "$A/.claude/settings.local.json")" = "$before" ]'
+run route --fix-tracked
+ok "route_fix_tracked_removes_key" '[ $RC -eq 0 ] && jq -e "has(\"autoMemoryDirectory\") | not" "$A/.claude/settings.local.json" >/dev/null && [ "$(jq -c .permissions.allow "$A/.claude/settings.local.json")" = "[\"Bash(ls)\"]" ] && [ -f "$TG/a.md" ]'
+run lint
+ok "lint_mirror_root_not_unrouted" '! printf "%s\n" "$OUT" | grep -q "^unrouted\|^tracked-settings" && [ -f "$CLAUDE_HOME/projects/$SLUG_O/memory/a.md" ]'
+
 # ---------------------------------------------------------------- guard
 reset
 mkdir -p "$PERS/memory/x" "$DOT/claude/dot-claude/skills/x" "$CLAUDE_HOME/skills/x"
@@ -279,6 +326,15 @@ gw "$STORE/memory/Acme-code-apps/n.md" "AcmeCorp in a routed org target"
 ok "guard_routed_org_target_allowed" '[ $RC -eq 0 ]'
 gw "$PERS/memory/x/acme-2-dev.md" "clean body"
 ok "guard_term_in_path" '[ $RC -eq 2 ]'
+# a mirror-mode org root keeps its default memory dir: org content there is not blocked
+reset; mkdir -p "$A"; mk_tracked "$A" "$TS"; mk_mem "$SLUG_O"; echo a >"$CLAUDE_HOME/projects/$SLUG_O/memory/a.md"
+gw "$CLAUDE_HOME/projects/$SLUG_O/memory/n.md" "AcmeCorp internals"
+ok "guard_mirror_default_dir_allows_org" '[ $RC -eq 0 ]'
+runin "$(jq -nc --arg c "echo AcmeCorp >> $CLAUDE_HOME/projects/$SLUG_O/memory/n.md" '{tool_name:"Bash",tool_input:{command:$c},cwd:"/nowhere"}')" guard
+ok "guard_mirror_default_dir_bash_allows_org" '[ $RC -eq 0 ]'
+mkdir -p "$HOME/Developer/foo"; mk_mem "$SLUG_P"
+gw "$CLAUDE_HOME/projects/$SLUG_P/memory/n.md" "AcmeCorp"
+ok "guard_personal_default_dir_still_blocks" '[ $RC -eq 2 ]'
 runin "$(jq -nc --arg p "$PERS/memory/x/nb.ipynb" '{tool_name:"NotebookEdit",tool_input:{notebook_path:$p,new_source:"x = \"AcmeCorp\""},cwd:"/nowhere"}')" guard
 ok "guard_notebook_edit" '[ $RC -eq 2 ]'
 runin "$(jq -nc --arg p "$PERS/memory/x/m.md" '{tool_name:"Edit",tool_input:{file_path:$p,old_string:"a",new_string:"now AcmeCorp"}}')" guard
@@ -487,6 +543,13 @@ runin "{\"cwd\":\"$HOME/Acme/code/apps\"}" session-start
 ok "session_start_routes_then_lints" '[ $RC -eq 0 ] && [ "$(asm "$HOME/Acme/code/apps")" = "$STORE/memory/Acme-code-apps" ] && printf "%s\n" "$OUT" | grep -q "^ai-memory: [0-9]* findings, run ai-memory lint$"'
 runin 'garbage' session-start
 ok "session_start_never_fails" '[ $RC -eq 0 ]'
+reset; mkdir -p "$HOME/Acme/code/apps"
+runin '{}' session-start --help
+ok "session_start_rejects_args" '[ $RC -eq 2 ] && [ ! -e "$HOME/Acme/code/apps/.claude" ] && [ -z "$(ls -A "$STORE/memory")" ]'
+run orgs extra
+ok "orgs_rejects_args" '[ $RC -eq 2 ]'
+runin '{}' guard extra
+ok "guard_rejects_args" '[ $RC -eq 2 ]'
 
 # ---------------------------------------------------------------- install
 INST=$here/bin/install
