@@ -1,0 +1,12 @@
+#!/bin/sh
+# Leak gate (pre-push): fails closed. Enable with: git config core.hooksPath .githooks
+top=$(git rev-parse --show-toplevel) || exit 1
+tool=$top/scripts/Scripts/ai-memory/bin/ai-memory
+if [ ! -x "$tool" ]; then
+  echo "leak gate: $tool not found or not executable; refusing (fail closed)" >&2
+  exit 1
+fi
+"$tool" scan --push-stdin --repo "$top" || {
+  echo "leak gate: pre-push blocked (findings above)" >&2
+  exit 1
+}

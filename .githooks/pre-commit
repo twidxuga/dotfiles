@@ -1,0 +1,12 @@
+#!/bin/sh
+# Leak gate (pre-commit): fails closed. Enable with: git config core.hooksPath .githooks
+top=$(git rev-parse --show-toplevel) || exit 1
+tool=$top/scripts/Scripts/ai-memory/bin/ai-memory
+if [ ! -x "$tool" ]; then
+  echo "leak gate: $tool not found or not executable; refusing (fail closed)" >&2
+  exit 1
+fi
+"$tool" scan --staged --repo "$top" || {
+  echo "leak gate: pre-commit blocked (findings above)" >&2
+  exit 1
+}
