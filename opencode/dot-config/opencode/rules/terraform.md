@@ -35,5 +35,5 @@ globs:
 - Verify Bedrock model ARN versions against the actual app code defaults before hardcoding in IAM policies — version mismatch causes `AccessDeniedException`
 
 ## Private (Company-Specific) Rules
-- Company-specific Terraform rules (org SCP details, IRSA conventions, K8s namespace names, bundling specifics for the internal monorepo, PR references) live in `~/Documents/QuickAccess/kb/ai-agents/rules-terraform.md`
+- Company-specific Terraform rules (org SCP details, IRSA conventions, K8s namespace names, bundling specifics for the internal monorepo, PR references) live in your org store's `kb/rules-terraform.md` (find the store with `ai-memory orgs`)
 - Read that file before making Terraform changes in the internal infrastructure repo

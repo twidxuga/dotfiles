@@ -111,6 +111,6 @@ description: Global coding standards and workflow rules applied to all sessions
 
 ## Self-Improvement
 - Run `/evolve` after any session that revealed config gaps, repeated errors, or new patterns
-- Log what changed and why in `~/.config/opencode/EVOLUTION_LOG.md`
+- Log what changed and why to the kb (`~/Documents/QuickAccess/kb/ai-agents/EVOLUTION_LOG.md`) for personal changes, or to the org store (`<store>/kb/EVOLUTION_LOG.org.md`, store from `ai-memory orgs`) for org changes. Never to the public `~/.config/opencode/EVOLUTION_LOG.md`
 - Do not call Oracle to verify trivial tasks (CLI queries, single-command lookups, factual lookups) — Oracle is for architecture, debugging, and multi-system tradeoffs; calling it for trivial tasks wastes tokens and breaks ulw-loop verification
 - When Oracle gives a high-confidence recommendation that involves a config change (resolve.conditions, package.json exports, build tool options), reproduce locally to verify before applying — Oracle reasons from spec/docs, not from your specific tool versions, and its recommendation can be correct-in-theory but wrong-in-your-setup <!-- rule:r0d29ec -->

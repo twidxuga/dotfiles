@@ -54,25 +54,28 @@ opencode-mem is active and captures project memories automatically. Relevant pas
 
 This `~/.config/opencode/` directory is published to a **public GitHub repository**. Anything project-specific, company-specific, or personally identifying must NOT be added here.
 
-A private knowledge base lives at `~/Documents/QuickAccess/kb/ai-agents/` (synced via Dropbox, mounted at the same path on all the user's machines). **Start by reading `~/Documents/QuickAccess/kb/ai-agents/AGENTS.md`** — it's a small TOC routing you to topic files. Read topic files on demand:
+Private knowledge lives in two tiers, both off-repo:
+
+- **Personal kb** at `~/Documents/QuickAccess/kb/ai-agents/` (synced via Dropbox, mounted at the same path on all the user's machines). **Start by reading its `AGENTS.md`**, a small TOC routing you to topic files.
+- **Org stores**, one local git repo per employer or client on this Mac only. Find them with `ai-memory orgs`. Read `<store>/CLAUDE.md` (it holds the topic table) and then the `<store>/kb/*.md` topic files on demand. Company and client facts, infra notes and org Terraform rules (`<store>/kb/rules-terraform.md`, read alongside `~/.config/opencode/rules/terraform.md`) live there.
 
 | Entry point | When to read |
 |---|---|
-| `~/Documents/QuickAccess/kb/ai-agents/AGENTS.md` | Always read first — small TOC of private topic files |
-| Topic files (`company.md`, `aws.md`, `auth.md`, `dynamic-envs.md`, `terraform-conventions.md`, `observability.md`) | When session touches that domain — see the TOC for triggers |
-| `~/Documents/QuickAccess/kb/ai-agents/rules-terraform.md` | Any Terraform / IaC work — read alongside `~/.config/opencode/rules/terraform.md` |
-| `~/Documents/QuickAccess/kb/ai-agents/EVOLUTION_LOG.md` | When investigating "have we hit this before?" or reviewing past `/evolve` runs |
-| `~/Documents/QuickAccess/kb/ai-agents/QUICKACCESS-INDEX.md` | Index of `~/Documents/QuickAccess/` — read when you need to know what personal notes exist or where to add new content |
+| `~/Documents/QuickAccess/kb/ai-agents/AGENTS.md` | Always read first — small TOC of personal topic files |
+| `<store>/CLAUDE.md` and `<store>/kb/*.md` (via `ai-memory orgs`) | When the session touches an org's domain — the topic table says which file |
+| `~/Documents/QuickAccess/kb/ai-agents/EVOLUTION_LOG.md`, `<store>/kb/EVOLUTION_LOG.org.md` | When investigating "have we hit this before?" or reviewing past `/evolve` runs |
+| `~/Documents/QuickAccess/kb/ai-agents/QUICKACCESS-INDEX.md`, `<store>/kb/quickaccess-index.org.md` | Index of `~/Documents/QuickAccess/` — read when you need to know what notes exist or where to add new content |
 
 **Operational rules:**
 - You MAY read, add, and edit files under `~/Documents/QuickAccess/` when relevant to the task
 - You **MUST NEVER** delete or rename files under `~/Documents/QuickAccess/` — if a file is stale, flag it in `QUICKACCESS-INDEX.md` and let the user decide
-- When `/evolve` finds a new pattern that names a company, internal hostname, AWS profile, internal repo path, or other private detail, write it to the private kb — not to public `AGENTS.md` / `rules/` / `EVOLUTION_LOG.md`
-- The private kb is plain Markdown — treat it the same way you treat this AGENTS.md when forming context
+- When `/evolve` finds a new pattern that names a company, internal hostname, AWS profile, internal repo path, or other private detail, write it to that org's store (`<store>/kb/`), personal facts to the kb — not to public `AGENTS.md` / `rules/`. Run `ai-memory check <file>` on what you write
+- OpenCode has no write guard: run `ai-memory check FILE` before writing to the kb or `~/.dotfiles`
+- The private tiers are plain Markdown — treat them the same way you treat this AGENTS.md when forming context
 
 ## Self-Improvement
 
-Run `/evolve` to trigger a structured analysis of recent sessions and apply improvements. Sensitive findings go to `~/Documents/QuickAccess/kb/ai-agents/`; generic findings go here.
+Run `/evolve` to trigger a structured analysis of recent sessions and apply improvements. Org findings go to the org store, personal findings to `~/Documents/QuickAccess/kb/ai-agents/`; generic behaviour rules go here.
 
 ## Infrastructure Context (generic)
 
@@ -82,7 +85,7 @@ Run `/evolve` to trigger a structured analysis of recent sessions and apply impr
 - Auth: Keycloak
 - Observability: Datadog (MCP connected via `datadog_mcp_cli` at `~/.local/bin/datadog_mcp_cli`, OAuth token in `~/Library/Application Support/Datadog/`)
 
-Company-specific specifics (AWS profile names, account IDs, internal hostnames, internal repo paths, dynamic-env conventions, product / monorepo / namespace details, auth realm details) live in `~/Documents/QuickAccess/kb/ai-agents/AGENTS.md`.
+Company-specific specifics (AWS profile names, account IDs, internal hostnames, internal repo paths, dynamic-env conventions, product / monorepo / namespace details, auth realm details) live in the org stores (`ai-memory orgs`, then `<store>/CLAUDE.md`).
 
 ## Thinking Budget (Anthropic Extended Thinking)
 
