@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# switch-over: turn ~/.claude into the stow-managed `claude` package from ~/.dotfiles.
+# Run it by hand in a plain terminal, with every `claude` session quit.
+#   switch-over [--dry-run]
+# Order: pre-checks -> tarball of ~/.claude -> `stow -n` conflicts moved (never deleted) to
+#   <archive>/pre-stow/<relpath> -> stow -> install -> verify -> only then ~/.claude/.git to the archive.
+# A failure after the first change leaves everything in place and says to run `rollback`.
+# Bash 3.2 and Linux bash 5. Exit: 0 ok (or already done), 1 failed or refused, 2 usage.
+# Env (tests): AI_MEMORY_DOTFILES, SWITCH_ARCHIVE, SWITCH_INSTALL, SWITCH_TOOL, SWITCH_STOW.
+set -eu
+
+DRY=0
+case ${1:-} in
+  --dry-run) DRY=1; [ $# -eq 1 ] || { echo "usage: switch-over [--dry-run]" >&2; exit 2; };;
+  '') ;;
+  *) echo "usage: switch-over [--dry-run]" >&2; exit 2;;
+esac
+
+CH=$HOME/.claude
+DOT=${AI_MEMORY_DOTFILES:-$HOME/.dotfiles}
+PKG=claude
+PKGDIR=$DOT/$PKG/dot-claude
+HERE=$(cd -P "$(dirname "$0")" && pwd -P)
+INSTALL=${SWITCH_INSTALL:-$HERE/install}
+TOOL=${SWITCH_TOOL:-$HERE/ai-memory}
+STOW=${SWITCH_STOW:-stow}
+ARCH=${SWITCH_ARCHIVE:-$HOME/Archive/ai-migration-2026-11-14}
+AIP=${AI_MEMORY_CONFIG:-$HOME/.config/ai-private}
+TS=$(date +%Y%m%d-%H%M%S)
+LOG=$ARCH/switch-over-$TS.log
+STATE=$ARCH/switch-over-$TS.state
+TAR=$ARCH/dot-claude-pre-switch-$TS.tgz
+SKB=$ARCH/skills-before-$TS.txt
+SBK=$ARCH/settings.json.pre-switch-$TS
+export AI_MEMORY_DOTFILES=$DOT
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/switch-over.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+
+say() { echo "$*"; if [ "$DRY" = 0 ] && [ -f "$LOG" ]; then echo "$*" >>"$LOG"; fi; }
+die() { say "switch-over: $*"; exit 1; }
+fail_after() { say "switch-over: FAILED: $*"; say "Nothing was deleted. To undo: $HERE/rollback $STATE"; exit 1; }
+state() { if [ "$DRY" = 0 ]; then echo "$1" >>"$STATE"; fi; }
+# run a command, show and log its output, return its status
+runlog() {
+  local rc=0
+  "$@" >"$TMP/out" 2>&1 || rc=$?
+  while IFS= read -r l || [ -n "$l" ]; do say "  $l"; done <"$TMP/out"
+  return "$rc"
+}
+tmpl() { if [ "$DRY" = 1 ]; then say "DRY-RUN would: $*"; return 0; fi; return 1; }
+
+claude_procs() { # running claude processes: native binary, claude on PATH, or node/bun claude
+  ps -axo pid=,command= 2>/dev/null | awk -v me="$$" '
+    { pid=$1; c=$2; n=split(c, a, "/"); b=a[n]
+      if (pid == me) next
+      if (b == "claude" || c ~ /\/claude\/versions\/[^\/ ]+$/) { print; next }
+      if (b == "node" || b == "bun") { n=split($3, a, "/"); if (a[n] == "claude") print } }'
+}
+
+say "switch-over $TS$( [ "$DRY" = 1 ] && echo ' (dry run)' )"
+
+# ------------------------------------------------------------------ pre-checks
+PROBLEMS=0
+problem() { say "pre-check: $*"; PROBLEMS=$((PROBLEMS+1)); }
+for c in jq tar awk "$STOW"; do command -v "$c" >/dev/null 2>&1 || problem "$c is not installed"; done
+[ -d "$CH" ] || problem "$CH does not exist"
+[ -d "$PKGDIR" ] || problem "package dir $PKGDIR missing"
+[ -x "$INSTALL" ] || problem "install script $INSTALL is not executable"
+[ -x "$TOOL" ] || problem "ai-memory tool $TOOL is not executable"
+{ [ -f "$CH/settings.json" ] && jq -e . "$CH/settings.json" >/dev/null 2>&1; } || problem "$CH/settings.json is missing or not valid JSON"
+if [ -d "$CH/.git" ] && [ -e "$ARCH/dot-claude-history.git" ]; then
+  problem "$ARCH/dot-claude-history.git already exists, refusing to overwrite it"
+fi
+if [ -L "$CH/CLAUDE.md" ] && [ "$CH/CLAUDE.md" -ef "$PKGDIR/CLAUDE.md" ]; then
+  say "already switched over (CLAUDE.md links into the package): nothing to do"
+  exit 0
+fi
+PROCS=$(claude_procs || true)
+if [ -n "$PROCS" ]; then
+  say "pre-check: claude processes are running. Quit every session first (run session-save before):"
+  printf '%s\n' "$PROCS" | while IFS= read -r l; do say "    $l"; done
+  PROBLEMS=$((PROBLEMS+1))
+fi
+if [ "$PROBLEMS" -gt 0 ]; then
+  if [ "$DRY" = 1 ]; then say "DRY-RUN: a real run would refuse now ($PROBLEMS pre-check problem(s)); continuing to show the plan"
+  else die "refusing: $PROBLEMS pre-check problem(s). Nothing was changed."; fi
+fi
+
+if [ "$DRY" = 0 ]; then
+  [ -d "$ARCH" ] || mkdir -p "$ARCH"
+  chmod 700 "$ARCH"
+  ( umask 077; : >"$LOG"; : >"$STATE" )
+  say "log: $LOG"
+  state "ts=$TS"
+  state "pkg=$PKG"
+fi
+
+# ------------------------------------------------------------------ 1. before list
+if [ "$DRY" = 1 ]; then SKB=$TMP/skills-before.txt; fi
+ls -1 "$CH/skills" 2>/dev/null | LC_ALL=C sort >"$SKB" || true
+say "1. skills before: $(wc -l <"$SKB" | tr -d ' ') entries ($SKB)"
+state "skills_before=$SKB"
+
+# ------------------------------------------------------------------ 2. tarball + settings copy
+say "2. tarball of $CH -> $TAR"
+if ! tmpl "tar (excluding projects/*/*.jsonl, plugins/cache, file-history, debug, shell-snapshots, telemetry) and copy settings.json to $SBK"; then
+  ( umask 077
+    tar --exclude='.claude/projects/*/*.jsonl' --exclude='.claude/plugins/cache' --exclude='.claude/file-history' \
+        --exclude='.claude/debug' --exclude='.claude/shell-snapshots' --exclude='.claude/telemetry' \
+        -czf "$TAR" -C "$HOME" .claude ) || fail_after "tar failed"
+  tar -tzf "$TAR" 2>/dev/null | grep -qx '.claude/settings.json' || fail_after "tarball does not list .claude/settings.json"
+  ( umask 077; cp -p "$CH/settings.json" "$SBK" ) || fail_after "cannot back up settings.json"
+  state "tarball=$TAR"
+  state "settings_backup=$SBK"
+  say "   tarball ok ($(wc -c <"$TAR" | tr -d ' ') bytes), settings.json copied to $SBK"
+fi
+
+# ------------------------------------------------------------------ 3. conflicts
+STOWARGS="--dotfiles --no-folding -d $DOT -t $HOME"
+say "3. stow -n: conflicts"
+RC=0
+# shellcheck disable=SC2086
+"$STOW" -n -v $STOWARGS "$PKG" >"$TMP/stow-n" 2>&1 || RC=$?
+: >"$TMP/conflicts"
+if [ "$RC" -ne 0 ]; then
+  while IFS= read -r l; do
+    case $l in
+      *'* existing target is not owned by stow: '*) p=${l##*stow: };;
+      *'* existing target is neither a link nor a directory: '*) p=${l##*directory: };;
+      *'* cannot stow '*' over existing target '*' since neither a link nor a directory'*)
+        p=${l#*over existing target }; p=${p%% since *};;
+      *'* '*) say "   unexpected conflict kind: $l"; die "aborting before any move (unknown stow conflict)";;
+      *) continue;;
+    esac
+    printf '%s\n' "$p" >>"$TMP/conflicts"
+  done <"$TMP/stow-n"
+  if [ ! -s "$TMP/conflicts" ]; then
+    while IFS= read -r l; do say "   $l"; done <"$TMP/stow-n"
+    die "stow -n failed without a conflict list; aborting before any move"
+  fi
+fi
+NCONF=$(wc -l <"$TMP/conflicts" | tr -d ' ')
+say "   $NCONF conflicting path(s)"
+# validate all before moving any
+BAD=0
+while IFS= read -r p; do
+  case $p in
+    .claude/*) ;;
+    *) say "   REFUSE $p: outside .claude/"; BAD=1; continue;;
+  esac
+  case $p in *..*) say "   REFUSE $p: contains .."; BAD=1; continue;; esac
+  if [ -L "$HOME/$p" ]; then say "   symlink  $p"
+  elif [ -f "$HOME/$p" ]; then say "   file     $p"
+  elif [ -d "$HOME/$p" ]; then say "   REFUSE $p: is a directory"; BAD=1
+  elif [ ! -e "$HOME/$p" ]; then say "   REFUSE $p: does not exist"; BAD=1
+  else say "   REFUSE $p: not a regular file or symlink"; BAD=1; fi
+  if [ -e "$ARCH/pre-stow/$p" ] || [ -L "$ARCH/pre-stow/$p" ]; then say "   REFUSE $p: $ARCH/pre-stow/$p already exists"; BAD=1; fi
+done <"$TMP/conflicts"
+[ "$BAD" = 0 ] || die "unexpected conflicts above: aborting before any move. Nothing was changed except the archive files."
+
+if tmpl "move the $NCONF path(s) above to $ARCH/pre-stow/<relpath>, then: stow -v $STOWARGS $PKG ; $INSTALL ; verify ; mv $CH/.git $ARCH/dot-claude-history.git"; then
+  say "DRY-RUN done: nothing was changed."
+  exit 0
+fi
+
+say "   moving to $ARCH/pre-stow/"
+while IFS= read -r p; do
+  mkdir -p "$ARCH/pre-stow/$(dirname "$p")" || fail_after "cannot create pre-stow dir for $p"
+  mv "$HOME/$p" "$ARCH/pre-stow/$p" || fail_after "cannot move $p"
+  state "moved=$p"
+  say "   moved $p"
+done <"$TMP/conflicts"
+RC=0
+# shellcheck disable=SC2086
+"$STOW" -n -v $STOWARGS "$PKG" >"$TMP/stow-n2" 2>&1 || RC=$?
+if [ "$RC" -ne 0 ]; then
+  while IFS= read -r l; do say "   $l"; done <"$TMP/stow-n2"
+  fail_after "conflicts remain after moving"
+fi
+
+# ------------------------------------------------------------------ 4. stow
+say "4. stow $PKG"
+state "stowed=1"
+# shellcheck disable=SC2086
+runlog "$STOW" -v $STOWARGS "$PKG" || fail_after "stow failed"
+
+# ------------------------------------------------------------------ 5. install
+say "5. install"
+runlog "$INSTALL" || fail_after "install exited non-zero"
+
+# ------------------------------------------------------------------ 6. verify
+say "6. verify"
+VF=0
+if [ -L "$CH/CLAUDE.md" ] && [ "$CH/CLAUDE.md" -ef "$PKGDIR/CLAUDE.md" ]; then say "   ok   CLAUDE.md links into the package"
+else say "   FAIL CLAUDE.md is not a link into the package"; VF=1; fi
+mkdir -p "$TMP/r/c" "$TMP/r/a"
+[ -f "$AIP/settings.machine.json" ] && cp "$AIP/settings.machine.json" "$TMP/r/a/"
+if CLAUDE_HOME=$TMP/r/c AI_MEMORY_CONFIG=$TMP/r/a "$TOOL" settings render >/dev/null 2>&1 \
+   && [ "$(jq -S . "$CH/settings.json" 2>/dev/null)" = "$(jq -S . "$TMP/r/c/settings.json")" ]; then
+  say "   ok   settings.json equals the render of settings.base.json + settings.machine.json"
+else say "   FAIL settings.json differs from the render"; VF=1; fi
+ls -1 "$CH/skills" 2>/dev/null | LC_ALL=C sort >"$TMP/skills-after.txt" || true
+if cmp -s "$SKB" "$TMP/skills-after.txt"; then say "   ok   skill names equal the before list"
+else
+  say "   FAIL skill names differ from the before list:"
+  diff "$SKB" "$TMP/skills-after.txt" | while IFS= read -r l; do say "      $l"; done || true
+  VF=1
+fi
+if LINTOUT=$("$TOOL" lint 2>&1); then say "   ok   ai-memory lint clean"
+else say "   note ai-memory lint reports (informational):"; printf '%s\n' "$LINTOUT" | while IFS= read -r l; do say "      $l"; done; fi
+[ "$VF" = 0 ] || fail_after "verification failed; ~/.claude/.git stays where it is"
+
+# ------------------------------------------------------------------ 7. archive the old history
+if [ -d "$CH/.git" ]; then
+  say "7. mv $CH/.git -> $ARCH/dot-claude-history.git"
+  mv "$CH/.git" "$ARCH/dot-claude-history.git" || fail_after "cannot move .git"
+  state "git_moved=1"
+else
+  say "7. no $CH/.git to archive"
+fi
+state "done=1"
+say "switch-over complete. Now: start Claude, check /memory shows the three CLAUDE.md files, run session-restore."
+say "Undo any time with: $HERE/rollback $STATE"

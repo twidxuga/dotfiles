@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# rollback: undo bin/switch-over using its state file.
+#   rollback [--dry-run] [STATE_FILE]      (default: the newest <archive>/switch-over-*.state)
+# `stow -D` the package, put the moved paths back from <archive>/pre-stow/, restore settings.json from the
+# copy taken at the start of the run (the current one is kept as settings.json.bak-rollback-<ts>), and put
+# ~/.claude/.git back when it had been archived. Never deletes data. install's other effects (links in
+# ~/.config/ai-private, memory routing) are harmless and are not undone. The full tarball in the archive
+# is the last resort. Run in a plain terminal with every `claude` session quit.
+# Bash 3.2 and Linux bash 5. Exit: 0 ok, 1 failed or refused, 2 usage.
+# Env (tests): AI_MEMORY_DOTFILES, SWITCH_ARCHIVE, SWITCH_STOW.
+set -eu
+
+DRY=0
+SF=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --dry-run) DRY=1;;
+    -*) echo "usage: rollback [--dry-run] [STATE_FILE]" >&2; exit 2;;
+    *) [ -z "$SF" ] || { echo "usage: rollback [--dry-run] [STATE_FILE]" >&2; exit 2; }; SF=$1;;
+  esac
+  shift
+done
+
+CH=$HOME/.claude
+DOT=${AI_MEMORY_DOTFILES:-$HOME/.dotfiles}
+STOW=${SWITCH_STOW:-stow}
+ARCH=${SWITCH_ARCHIVE:-$HOME/Archive/ai-migration-2026-11-14}
+TS=$(date +%Y%m%d-%H%M%S)
+LOG=$ARCH/rollback-$TS.log
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/rollback.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+
+say() { echo "$*"; if [ "$DRY" = 0 ] && [ -f "$LOG" ]; then echo "$*" >>"$LOG"; fi; }
+die() { say "rollback: $*"; exit 1; }
+do_() { # run (or just print in a dry run)
+  if [ "$DRY" = 1 ]; then say "DRY-RUN would: $*"; return 0; fi
+  "$@"
+}
+
+claude_procs() {
+  ps -axo pid=,command= 2>/dev/null | awk -v me="$$" '
+    { pid=$1; c=$2; n=split(c, a, "/"); b=a[n]
+      if (pid == me) next
+      if (b == "claude" || c ~ /\/claude\/versions\/[^\/ ]+$/) { print; next }
+      if (b == "node" || b == "bun") { n=split($3, a, "/"); if (a[n] == "claude") print } }'
+}
+
+if [ -z "$SF" ]; then
+  SF=$(ls -1 "$ARCH"/switch-over-*.state 2>/dev/null | LC_ALL=C sort | tail -1 || true)
+  [ -n "$SF" ] || die "no state file found in $ARCH"
+fi
+[ -f "$SF" ] || die "state file $SF not found"
+
+PROCS=$(claude_procs || true)
+if [ -n "$PROCS" ]; then
+  say "rollback: claude processes are running. Quit every session first:"
+  printf '%s\n' "$PROCS" | while IFS= read -r l; do say "    $l"; done
+  if [ "$DRY" = 1 ]; then say "DRY-RUN: a real run would refuse now; continuing to show the plan"
+  else say "rollback: refusing. Nothing was changed."; exit 1; fi
+fi
+command -v "$STOW" >/dev/null 2>&1 || die "$STOW is not installed"
+[ -d "$CH" ] || die "$CH does not exist"
+
+# read the state file
+PKG=claude; STOWED=0; GITMOVED=0; SBK=; SKB=; ROLLED=
+: >"$TMP/moved"
+while IFS= read -r line || [ -n "$line" ]; do
+  k=${line%%=*}; v=${line#*=}
+  case $k in
+    pkg) PKG=$v;;
+    stowed) STOWED=$v;;
+    moved) printf '%s\n' "$v" >>"$TMP/moved";;
+    git_moved) GITMOVED=$v;;
+    settings_backup) SBK=$v;;
+    skills_before) SKB=$v;;
+    rolled_back) ROLLED=$v;;
+  esac
+done <"$SF"
+[ -z "$ROLLED" ] || die "$SF was already rolled back ($ROLLED)"
+
+if [ "$DRY" = 0 ]; then
+  [ -d "$ARCH" ] || mkdir -p "$ARCH"
+  ( umask 077; : >"$LOG" )
+fi
+say "rollback $TS$( [ "$DRY" = 1 ] && echo ' (dry run)' ) using $SF"
+
+FAILS=0
+# 1. unstow
+if [ "$STOWED" = 1 ]; then
+  say "1. stow -D $PKG"
+  if [ "$DRY" = 1 ]; then
+    do_ "$STOW" -D -v --dotfiles --no-folding -d "$DOT" -t "$HOME" "$PKG"
+  elif "$STOW" -D -v --dotfiles --no-folding -d "$DOT" -t "$HOME" "$PKG" >"$TMP/out" 2>&1; then
+    say "   unstowed"
+  else
+    while IFS= read -r l; do say "   $l"; done <"$TMP/out"
+    say "   FAIL stow -D failed"; FAILS=$((FAILS+1))
+  fi
+else
+  say "1. package was never stowed: no stow -D"
+fi
+
+# 2. restore moved paths
+say "2. restore moved paths from $ARCH/pre-stow/"
+while IFS= read -r p; do
+  [ -n "$p" ] || continue
+  src=$ARCH/pre-stow/$p
+  if [ ! -e "$src" ] && [ ! -L "$src" ]; then say "   FAIL $p: $src is missing"; FAILS=$((FAILS+1)); continue; fi
+  if [ -e "$HOME/$p" ] || [ -L "$HOME/$p" ]; then say "   FAIL $p: something is at $HOME/$p, left alone ($src kept)"; FAILS=$((FAILS+1)); continue; fi
+  do_ mkdir -p "$(dirname "$HOME/$p")"
+  do_ mv "$src" "$HOME/$p"
+  say "   restored $p"
+done <"$TMP/moved"
+
+# 3. settings.json
+if [ -n "$SBK" ] && [ -f "$SBK" ]; then
+  say "3. settings.json from $SBK"
+  if [ "$DRY" = 0 ]; then
+    if [ -f "$CH/settings.json" ]; then ( umask 077; cp -p "$CH/settings.json" "$CH/settings.json.bak-rollback-$TS" ); fi
+    cp -p "$SBK" "$CH/settings.json.new" && mv "$CH/settings.json.new" "$CH/settings.json"
+  else
+    do_ cp -p "$SBK" "$CH/settings.json"
+  fi
+else
+  say "3. no settings backup recorded: settings.json left as it is"
+fi
+
+# 4. .git
+if [ "$GITMOVED" = 1 ]; then
+  say "4. put .git back"
+  if [ -e "$CH/.git" ]; then say "   FAIL $CH/.git exists, left alone"; FAILS=$((FAILS+1))
+  elif [ ! -d "$ARCH/dot-claude-history.git" ]; then say "   FAIL $ARCH/dot-claude-history.git is missing"; FAILS=$((FAILS+1))
+  else do_ mv "$ARCH/dot-claude-history.git" "$CH/.git"; fi
+else
+  say "4. .git was not moved"
+fi
+
+# 5. verify
+if [ "$DRY" = 0 ]; then
+  say "5. verify"
+  if [ -L "$CH/CLAUDE.md" ] && [ "$CH/CLAUDE.md" -ef "$DOT/$PKG/dot-claude/CLAUDE.md" ]; then say "   FAIL CLAUDE.md still links into the package"; FAILS=$((FAILS+1))
+  else say "   ok   CLAUDE.md is not a link into the package"; fi
+  if [ -n "$SKB" ] && [ -f "$SKB" ]; then
+    ls -1 "$CH/skills" 2>/dev/null | LC_ALL=C sort >"$TMP/skills-after.txt" || true
+    if cmp -s "$SKB" "$TMP/skills-after.txt"; then say "   ok   skill names equal the before list"
+    else
+      say "   FAIL skill names differ from the before list:"
+      diff "$SKB" "$TMP/skills-after.txt" | while IFS= read -r l; do say "      $l"; done || true
+      FAILS=$((FAILS+1))
+    fi
+  fi
+  if [ "$FAILS" = 0 ]; then echo "rolled_back=$TS" >>"$SF"; fi
+fi
+
+if [ "$DRY" = 1 ]; then say "DRY-RUN done: nothing was changed."; exit 0; fi
+[ "$FAILS" = 0 ] || die "$FAILS problem(s) above; the full tarball in $ARCH can restore everything"
+say "rollback complete. log: $LOG"
