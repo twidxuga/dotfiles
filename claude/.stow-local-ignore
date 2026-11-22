@@ -1,0 +1,7 @@
+\.git
+^/README.*
+^/LICENSE.*
+\.omc
+\.DS_Store
+.*\.bak-.*
+settings\.base\.json

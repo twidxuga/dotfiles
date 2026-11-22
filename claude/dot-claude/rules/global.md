@@ -1,0 +1,1 @@
+../../../opencode/dot-config/opencode/rules/global.md

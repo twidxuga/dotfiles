@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# pin — show a frozen copy of a Claude Code session's latest turn (your prompt plus everything after it) in a tmux pane.
+#
+#   pin [-n N] [-t PANE] [-s SESSION_ID] [-p] [-o]
+#     -n N   0 = latest turn (default), 1 = the turn before last, ...
+#     -t     tmux pane running Claude (default $TMUX_PANE); used when no session id
+#     -s     session id (default $CLAUDE_CODE_SESSION_ID)
+#     -p     display-popup instead of a split (modal: blocks typing in Claude)
+#     -o     print the snapshot path and exit (no pane)
+#
+# Snapshots go to /tmp/claude-pin (PIN_DIR overrides); /tmp is cleared on reboot,
+# so they need no cleanup.
+#
+# tmux binding (no env available there, so pass the pane id):
+#   bind-key P run-shell -b "~/.claude/scripts/pin -t '#{pane_id}'"
+#
+# In the pin pane: q closes it, / searches, v opens the snapshot in $EDITOR.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+N=0 PANE=${TMUX_PANE:-} SID=${CLAUDE_CODE_SESSION_ID:-} POPUP=0 PRINT=0
+while getopts 'n:t:s:po' o; do
+  case $o in
+    n) N=$OPTARG ;; t) PANE=$OPTARG; SID= ;; s) SID=$OPTARG ;;
+    p) POPUP=1 ;; o) PRINT=1 ;; *) sed -n '2,15p' "$0"; exit 2 ;;
+  esac
+done
+
+die() { tmux display-message "pin: $*" 2>/dev/null || true; echo "pin: $*" >&2; exit 1; }
+
+# 1. resolve session id: explicit/env, else the pane's entry in the session registry
+if [ -z "$SID" ]; then
+  [ -n "$PANE" ] || die "no session id and no tmux pane"
+  for f in "$HOME"/.claude/sessions/*.json; do
+    jq -e --arg p "$PANE" '(.tmux // "") | endswith("." + $p)' "$f" >/dev/null 2>&1 || continue
+    pid=$(basename "$f" .json)
+    kill -0 "$pid" 2>/dev/null || continue   # stale registry entry
+    SID=$(jq -r .sessionId "$f"); break
+  done
+  [ -n "$SID" ] || die "pane $PANE is not a registered Claude session (teammate panes aren't registered)"
+fi
+
+# 2. transcript
+T=$(ls -t "$HOME"/.claude/projects/*/"$SID".jsonl 2>/dev/null | head -1 || true)
+[ -n "$T" ] || die "no transcript for session $SID"
+
+# 3. frozen snapshot
+DIR=${PIN_DIR:-/tmp/claude-pin}
+mkdir -p "$DIR"
+OUT="$DIR/${SID:0:8}-$(date +%Y%m%d-%H%M%S)-n$N.md"
+python3 "$HERE/pin-extract.py" "$T" "$N" > "$OUT" || { rm -f "$OUT"; die "nothing to pin"; }
+[ "$PRINT" = 1 ] && { echo "$OUT"; exit 0; }
+
+# 4. pager: glow > bat > less. glow renders to a file at the pane's width and less
+# pages that file (not a pipe), so less's v key works: LESSEDIT points it at the
+# markdown snapshot, opened in $EDITOR.
+q=$(printf %q "$OUT") qa=$(printf %q "${OUT%.md}.ansi")
+qe=$(printf %s "$q" | sed 's/[\\.:?%]/\\&/g')   # LESSEDIT is a prompt string: escape . : ? % \
+if command -v glow >/dev/null; then
+  VIEW="glow -s auto -w \$((\$(tput cols) - 4)) $q > $qa; LESSEDIT=\"\${EDITOR:-vi} $qe\" less -R $qa"
+elif command -v bat >/dev/null; then VIEW="bat --paging=always --style=plain --color=always -l md $q"
+else VIEW="less -R $q"; fi
+
+TARGET=${PANE:+-t $PANE}
+if [ "$POPUP" = 1 ]; then
+  tmux display-popup $TARGET -E -w 90% -h 90% -T " pinned turn (q to close) " "$VIEW"
+else
+  # stacked above the Claude pane (-v -b) and focused; quitting the pager closes it
+  tmux split-window $TARGET -v -b -l 45% "$VIEW"
+fi

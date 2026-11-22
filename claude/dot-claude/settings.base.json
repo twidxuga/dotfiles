@@ -1,25 +1,55 @@
 {
   "env": {
+    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
     "CLAUDE_CODE_DISABLE_ORG_MEMORY": "1"
   },
   "permissions": {
     "allow": [
+      "Bash(*)",
+      "Read",
+      "Glob",
+      "Grep",
+      "mcp__pencil",
+      "mcp__mcp_hub",
+      "WebFetch",
+      "WebSearch",
       "Edit(~/.dotfiles/**)"
-    ]
+    ],
+    "deny": []
   },
+  "model": "opus",
   "hooks": {
-    "SessionStart": [
+    "PreToolUse": [
       {
+        "matcher": "Bash",
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 't=$HOME/Scripts/ai-memory/bin/ai-memory; [ -x \"$t\" ] || { echo \"ai-memory missing: run install\" >&2; exit 0; }; exec \"$t\" session-start'",
-            "timeout": 15
+            "command": "mkdir -p \"${HOME}/.claude/logs\" && cat | jq -r '\"[\" + (now | strftime(\"%Y-%m-%d %H:%M:%S\")) + \"] $ \" + .tool_input.command' >> \"${HOME}/.claude/logs/bash-commands.log\"",
+            "timeout": 5
           }
         ]
-      }
-    ],
-    "PreToolUse": [
+      },
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mkdir -p \"${HOME}/.claude/logs\" && cat | jq -c '{time: (now | strftime(\"%Y-%m-%d %H:%M:%S\")), event: \"pre\", tool: .tool_name, input: .tool_input}' >> \"${HOME}/.claude/logs/all-tools.jsonl\"",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${HOME}/.claude/skills/team-teardown/scripts/spawn-gate.sh",
+            "timeout": 10
+          }
+        ]
+      },
       {
         "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
         "hooks": [
@@ -30,6 +60,195 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cat | jq -c '{time: (now | strftime(\"%Y-%m-%d %H:%M:%S\")), cmd: .tool_input.command, response: (.tool_response | tostring | .[0:200])}' >> \"${HOME}/.claude/logs/bash-audit.jsonl\" 2>/dev/null || true",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cat | jq -c '{time: (now | strftime(\"%Y-%m-%d %H:%M:%S\")), tool: .tool_name, response: (.tool_response | tostring | .[0:200])}' >> \"${HOME}/.claude/logs/mcp-tools.jsonl\" 2>/dev/null || true",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mkdir -p \"${HOME}/.claude/logs\" && cat | jq -r '\"[\" + (now | strftime(\"%Y-%m-%d %H:%M:%S\")) + \"] Session \" + .session_id + \" stopped\"' >> \"${HOME}/.claude/logs/sessions.log\"",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/Scripts/claude-supervisor/bin/attn hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "mkdir -p \"${HOME}/.claude/logs\" && cat | jq -r 'if ((.prompt // \"\") | test(\"^\\\\s*$|^\\\\s*(Hello memory agent|You are a Claude-Mem|<observed_from_primary_session>|<task-notification>|--- MODE SWITCH|[0-9]+ background agents were stopped by the user)\")) then empty else \"[\" + (now | strftime(\"%Y-%m-%d %H:%M:%S\")) + \"] \" + .prompt end' >> \"${HOME}/.claude/logs/prompts.log\" 2>/dev/null || true",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${HOME}/.claude/skills/team-teardown/scripts/roster-line.sh",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${HOME}/.claude/skills/team-dispatch/scripts/dispatch-nudge.sh",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/Scripts/claude-supervisor/bin/attn hook",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/Scripts/claude-supervisor/bin/policy-hook.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${HOME}/.claude/skills/team-dispatch/scripts/session-start.sh",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 't=$HOME/Scripts/ai-memory/bin/ai-memory; [ -x \"$t\" ] || { echo \"ai-memory missing: run install\" >&2; exit 0; }; exec \"$t\" session-start'",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "other|logout|prompt_input_exit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${HOME}/.claude/skills/team-teardown/scripts/session-end.sh",
+            "timeout": 15
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/Scripts/claude-supervisor/bin/attn hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/Scripts/claude-supervisor/bin/attn hook",
+            "timeout": 5
+          }
+        ]
+      }
     ]
-  }
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "ccstatusline"
+  },
+  "enabledPlugins": {
+    "superpowers@claude-plugins-official": true,
+    "claude-mem@thedotmack": true,
+    "claude-hud@claude-hud": true,
+    "oh-my-claudecode@omc": true,
+    "typescript-lsp@claude-plugins-official": true,
+    "buildkite@buildkite-skills": true
+  },
+  "extraKnownMarketplaces": {
+    "thedotmack": {
+      "source": {
+        "source": "github",
+        "repo": "thedotmack/claude-mem"
+      }
+    },
+    "claude-hud": {
+      "source": {
+        "source": "github",
+        "repo": "jarrodwatts/claude-hud"
+      }
+    },
+    "omc": {
+      "source": {
+        "source": "github",
+        "repo": "Yeachan-Heo/oh-my-claudecode"
+      }
+    },
+    "buildkite-skills": {
+      "source": {
+        "source": "github",
+        "repo": "buildkite/skills"
+      }
+    }
+  },
+  "viewMode": "verbose",
+  "tui": "fullscreen",
+  "showThinkingSummaries": true,
+  "skipDangerousModePermissionPrompt": true,
+  "skipWorkflowUsageWarning": true,
+  "theme": "dark",
+  "editorMode": "vim",
+  "showTurnDuration": true,
+  "teammateMode": "tmux"
 }
