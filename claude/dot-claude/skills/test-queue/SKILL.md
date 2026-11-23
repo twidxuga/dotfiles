@@ -94,7 +94,18 @@ needed.
   (`tq classify -C DIR -- 'command'`, for checking a pattern). Linked as
   `~/.local/bin/tq`.
 - State: `~/.local/state/test-queue/<queue>/*.json`, one ticket per waiting or
-  running command. A ticket counts only while its process, or the command it
-  started, is the same live process (pid and start time). Tickets of dead
-  processes are pruned automatically, so a crash never blocks the queue.
+  running command.
+  - A ticket counts while its wrapper is the same live process (pid plus a
+    start time read in a fixed locale and timezone).
+  - It also counts while any process of the command's own process group is
+    still running.
+  - Tickets of dead processes are pruned, so a crash never blocks the queue.
+  - If `ps` fails, nothing is pruned.
+- Signals: the command runs in its own process group. SIGINT, SIGTERM or
+  SIGHUP to `tq` is forwarded to the whole group. After 10 s (`TQ_GRACE`)
+  whatever is left gets SIGKILL, and only then is the turn released. If `tq`
+  itself is SIGKILLed, the queue stays held until the orphaned command ends,
+  so heavy runs never overlap.
+- The deny message wraps the command in your login shell (`$SHELL -c`), so
+  zsh syntax and globs behave as they would in the Bash tool.
 - `tests/test-tq.sh`: runs on temporary config, state and repos.

@@ -47,14 +47,29 @@ def load_queues() -> dict:
         except (OSError, ValueError) as e:
             print(f"tq: skipping {f}: {e}", file=sys.stderr)
             continue
-        for name, q in (data.get("queues") or {}).items():
-            q = dict(q)
-            q["name"] = name
-            q["slots"] = max(1, int(q.get("slots", 1)))
-            q["repos"] = [os.path.realpath(os.path.expanduser(r)) for r in q.get("repos", [])]
-            q["kinds"] = list(q.get("kinds", []))
-            q["match"] = [re.compile(p) for p in q.get("match", [])]
-            q["source"] = f
+        qs = data.get("queues") if isinstance(data, dict) else None
+        if not isinstance(qs, dict):
+            print(f"tq: skipping {f}: no \"queues\" object", file=sys.stderr)
+            continue
+        for name, q in qs.items():
+            try:
+                if not isinstance(q, dict):
+                    raise ValueError("queue must be an object")
+                for key in ("repos", "kinds", "match"):
+                    if not isinstance(q.get(key, []), list) or not all(isinstance(x, str) for x in q.get(key, [])):
+                        raise ValueError(f"{key} must be a list of strings")
+                q = dict(q)
+                q["name"] = name
+                q["slots"] = max(1, int(q.get("slots", 1)))
+                q["repos"] = [os.path.realpath(os.path.expanduser(r)) for r in q.get("repos", [])]
+                q["kinds"] = list(q.get("kinds", []))
+                q["match"] = [re.compile(x) for x in q.get("match", [])]
+                q["source"] = f
+            except (ValueError, TypeError, re.error) as e:
+                print(f"tq: skipping queue {name!r} in {f}: {e}", file=sys.stderr)
+                continue
+            if name in queues:
+                print(f"tq: queue {name!r} in {f} replaces the one in {queues[name]['source']}", file=sys.stderr)
             queues[name] = q
     return queues
 
@@ -62,7 +77,10 @@ def load_queues() -> dict:
 
 PM = {"bun", "npm", "pnpm", "yarn"}
 EXECUTORS = {"bunx", "npx", "pnpx"}
-WRAPPERS = {"time", "nohup", "nice", "caffeinate", "command", "exec", "builtin", "stdbuf", "unbuffer"}
+WRAPPERS = {"time", "nohup", "nice", "caffeinate", "command", "exec", "builtin", "stdbuf", "unbuffer", "xargs"}
+WRAPPER_VALUE_OPTS = {"nice": {"-n"}, "env": {"-u", "-C", "-S"}, "stdbuf": {"-i", "-o", "-e"}, "timeout": {"-s", "-k"},
+                      "gtimeout": {"-s", "-k"}, "xargs": {"-n", "-P", "-I", "-L", "-s", "-E", "-J"}, "caffeinate": {"-t", "-w"}}
+RESERVED = {"if", "then", "do", "else", "elif", "while", "until", "!", "{", "}"}
 SHELLS = {"sh", "bash", "zsh", "dash"}
 OPS = {"&&", "||", ";", "|", "&", "|&", ";;", "(", ")", "{", "}", "\n"}
 SCRIPT_KINDS = [
@@ -127,21 +145,21 @@ def strip_prefix(argv: list[str]) -> list[str]:
     a = list(argv)
     while a:
         w = a[0]
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
+        b = os.path.basename(w)
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w) or w in RESERVED:
             a.pop(0)
-        elif w in (">", ">>", "<", "2>", "&>") and len(a) > 1:
+        elif re.match(r"^\d*$", w) and len(a) > 2 and re.match(r"^[<>&]+$", a[1]):
+            a = a[3:]  # 2>/dev/null, 2>&1 in front of the command
+        elif re.match(r"^[<>&]+$", w) and len(a) > 1:
             a = a[2:]
-        elif w in WRAPPERS:
+        elif b in WRAPPERS or b in ("env", "timeout", "gtimeout"):
             a.pop(0)
-        elif w == "env":
-            a.pop(0)
-            while a and (a[0].startswith("-") or "=" in a[0]):
-                a.pop(0)
-        elif w in ("timeout", "gtimeout"):
-            a.pop(0)
-            while a and a[0].startswith("-"):
-                a.pop(0)
-            if a:
+            vals = WRAPPER_VALUE_OPTS.get(b, set())
+            while a and (a[0].startswith("-") or (b == "env" and "=" in a[0])):
+                opt = a.pop(0)
+                if opt in vals and a:
+                    a.pop(0)
+            if b in ("timeout", "gtimeout") and a:
                 a.pop(0)  # the duration
         else:
             break
@@ -183,7 +201,10 @@ def kinds_of(argv: list[str]) -> set:
     w = os.path.basename(a[0])
     rest = a[1:]
     if w in EXECUTORS:
-        rest = [x for x in rest if not x.startswith("-")]
+        while rest and rest[0].startswith("-"):
+            opt = rest.pop(0)
+            if opt in ("-p", "--package") and rest:
+                rest.pop(0)
         return kinds_of(rest) if rest else set()
     if w in RUNNERS:
         if w in ("tsc", "vue-tsc") and any(x in ("-v", "--version", "-h", "--help", "--init", "--showConfig") for x in rest):
@@ -237,7 +258,11 @@ def seg_dir(argv: list[str], cwd: str) -> str:
     w = os.path.basename(a[0]) if a else ""
     d = None
     if w == "git":
-        d = opt_value(a[:4], ("-C",))
+        i = 1
+        while i < len(a) and a[i].startswith("-"):
+            if a[i] == "-C" and i + 1 < len(a):
+                d = os.path.join(d or "", a[i + 1]) if d else a[i + 1]
+            i += 2 if a[i] in ("-C", "-c", "--git-dir", "--work-tree") else 1
     elif w in PM or w in EXECUTORS or w == "turbo":
         d = opt_value(a, ("--cwd", "--prefix", "--dir", "-C"))
     if d:
@@ -289,9 +314,41 @@ def queue_for(argv: list[str], cwd: str, queues: dict) -> str | None:
     return None
 
 
+def substitutions(cmd: str) -> list[str]:
+    """Bodies of $(...) and `...` outside single quotes (the tokenizer misses those inside double quotes)."""
+    out, i, sq, n = [], 0, False, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if c == "\\" and not sq:
+            i += 2
+            continue
+        if c == "'" :
+            sq = not sq
+        elif not sq and cmd.startswith("$(", i) and not cmd.startswith("$((", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                depth += {"(": 1, ")": -1}.get(cmd[j], 0)
+                j += 1
+            out.append(cmd[i + 2:j - 1])
+            i = j
+            continue
+        elif not sq and c == "`":
+            j = cmd.find("`", i + 1)
+            if j < 0:
+                break
+            out.append(cmd[i + 1:j])
+            i = j + 1
+            continue
+        i += 1
+    return out
+
+
 def classify(cmd: str, cwd: str, queues: dict, depth: int = 0) -> list[tuple[str, str]]:
     """[(queue, segment text)] for each unqueued heavy segment of a shell command line."""
     hits = []
+    if depth < 3:
+        for body in substitutions(strip_heredocs(cmd)):  # unquoted ones are also seen below; deduped at the end
+            hits += classify(body, cwd, queues, depth + 1)
     cur = cwd
     for seg in segments(tokenize(cmd)):
         a = strip_prefix(seg)
@@ -306,6 +363,12 @@ def classify(cmd: str, cwd: str, queues: dict, depth: int = 0) -> list[tuple[str
             cur = os.path.normpath(os.path.join(cur, os.path.expanduser(a[1])))
             continue
         if is_tq(a[0]):
+            named = a[2] if len(a) > 2 and a[1] == "run" and a[2] != "--" else None
+            if named and "--" in a and depth < 3:
+                inner = a[a.index("--") + 1:]
+                for q, segtext in classify(" ".join(shlex.quote(x) for x in inner), cur, queues, depth + 1):
+                    if q != named:
+                        hits.append((q, segtext))
             continue
         if w in SHELLS and depth < 3:
             c = opt_value(a, ("-c", "-lc", "-ic", "-ec", "-xc"))
@@ -319,7 +382,12 @@ def classify(cmd: str, cwd: str, queues: dict, depth: int = 0) -> list[tuple[str
         q = queue_for(a, cur, queues)
         if q:
             hits.append((q, " ".join(a)))
-    return hits
+    seen, uniq = set(), []
+    for h in hits:
+        if h not in seen:
+            seen.add(h)
+            uniq.append(h)
+    return uniq
 
 # ---------------------------------------------------------------- queue state
 
@@ -329,17 +397,33 @@ def qdir(name: str) -> str:
     return d
 
 
-def proc_starts(pids: list[int]) -> dict:
-    pids = [p for p in pids if p]
-    if not pids:
+PS_ENV = dict(os.environ, LC_ALL="C", LANG="C", TZ="UTC")
+
+
+def proc_starts(pids: list, env: dict | None = None) -> dict:
+    """{pid: start time} in a fixed format (C locale, UTC), so every reader agrees whatever its environment.
+    Lists all processes rather than -p: macOS ps prints nothing at all if any listed pid is out of range."""
+    want = {p for p in pids if isinstance(p, int) and p > 0}
+    if not want:
         return {}
-    p = subprocess.run(["ps", "-o", "pid=,lstart=", "-p", ",".join(str(x) for x in pids)], capture_output=True, text=True)
+    try:
+        p = subprocess.run(["ps", "-A", "-o", "pid=,lstart="], capture_output=True, text=True, env=env or PS_ENV, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return {}
     out = {}
     for line in p.stdout.splitlines():
         f = line.split(None, 1)
-        if len(f) == 2:
+        if len(f) == 2 and f[0].isdigit() and int(f[0]) in want:
             out[int(f[0])] = f[1].strip()
     return out
+
+
+def live_groups() -> set | None:
+    try:
+        p = subprocess.run(["ps", "-A", "-o", "pgid="], capture_output=True, text=True, env=PS_ENV, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {int(x) for x in p.stdout.split() if x.isdigit()} or None
 
 
 def read_tickets(name: str) -> list[dict]:
@@ -358,13 +442,40 @@ def read_tickets(name: str) -> list[dict]:
     return ts
 
 
-def live_tickets(name: str) -> list[dict]:
-    """Tickets whose wrapper or child process is still the same process; prune the rest."""
+def pid_alive(pid) -> bool:
+    if not (isinstance(pid, int) and pid > 1):
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def same_proc(starts: dict, pid, pstart) -> bool:  # pstart in the C/UTC format
+    return isinstance(pid, int) and pid > 0 and bool(pstart) and starts.get(pid) == pstart
+
+
+def live_tickets(name: str, mine: str | None = None) -> list[dict]:
+    """Tickets still backed by their wrapper, or by a live process in the group it started; prune the rest.
+
+    A ticket is live while its wrapper is the same process (pid and start time), or while any process of
+    the command's process group runs (the wrapper may be gone but the tests not). If ps itself fails,
+    nothing is pruned: a broken ps must never empty the queue under a running holder."""
     ts = read_tickets(name)
-    starts = proc_starts([t.get("pid") for t in ts] + [t.get("child") for t in ts])
+    me = os.getpid()
+    starts = proc_starts([t.get("pid") for t in ts] + [me])
+    groups = live_groups() if any(t.get("pgid") for t in ts) else set()
+    if me not in starts or groups is None:
+        return ts
     live = []
     for t in ts:
-        ok = starts.get(t.get("pid")) == t.get("pstart") or (t.get("child") and starts.get(t.get("child")) == t.get("cstart"))
+        ok = t["_file"] == mine or same_proc(starts, t.get("pid"), t.get("pstart_c")) or (
+            isinstance(t.get("pgid"), int) and t["pgid"] > 1 and t["pgid"] in groups) or (
+            # tickets from tq before v2 recorded start times in the local locale: fall back to pid liveness
+            "v" not in t and (pid_alive(t.get("pid")) or pid_alive(t.get("child"))))
         if ok:
             live.append(t)
         else:
@@ -436,27 +547,69 @@ def describe(name: str, slots: int, live: list[dict] | None = None) -> str:
         return f"{name}: free"
     parts = []
     for t in run:
-        parts.append(f"running {fmt_age(now - t.get('started', t['queued']))}: {t.get('who')} `{t.get('cmd', '')[:100]}`")
+        parts.append(f"running {fmt_age(now - (t.get('started') or t.get('queued') or now))}: {t.get('who')} `{str(t.get('cmd', ''))[:100]}`")
     for i, t in enumerate(wait, 1):
-        parts.append(f"waiting #{i} {fmt_age(now - t['queued'])}: {t.get('who')} `{t.get('cmd', '')[:60]}`")
+        parts.append(f"waiting #{i} {fmt_age(now - (t.get('queued') or now))}: {t.get('who')} `{str(t.get('cmd', ''))[:60]}`")
     return f"{name}: " + "; ".join(parts)
 
 # ---------------------------------------------------------------- commands
 
+GRACE = float(os.environ.get("TQ_GRACE", "10"))
+
+
+def group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def stop_group(pgid: int, sig: int) -> None:
+    """Send sig to the command's process group, wait up to GRACE for it to go, then SIGKILL what is left."""
+    try:
+        os.killpg(pgid, sig)
+    except OSError:
+        return
+    deadline = time.time() + GRACE
+    while time.time() < deadline:
+        try:
+            os.waitpid(pgid, os.WNOHANG)  # reap the direct child if it has exited
+        except ChildProcessError:
+            pass
+        if not group_alive(pgid):
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
 def cmd_run(args: list[str]) -> int:
+    queues = load_queues()
     if "--" in args:
         i = args.index("--")
         opts, argv = args[:i], args[i + 1:]
+    elif args and args[0] in queues:
+        opts, argv = args[:1], args[1:]
     else:
         opts, argv = [], args
     if not argv:
         print("usage: tq run [QUEUE] -- CMD...", file=sys.stderr)
         return 2
-    queues = load_queues()
     name = opts[0] if opts else None
     if name is None:
-        cmdline = argv[2] if len(argv) >= 3 and os.path.basename(argv[0]) in SHELLS and argv[1].endswith("c") else " ".join(shlex.quote(x) for x in argv)
-        hits = classify(cmdline, os.getcwd(), queues)
+        if len(argv) >= 3 and os.path.basename(argv[0]) in SHELLS and re.match(r"^-[a-z]*c$", argv[1]):
+            cmdline = argv[2]
+        else:
+            cmdline = " ".join(shlex.quote(x) for x in argv)
+        try:
+            hits = classify(cmdline, os.getcwd(), queues)
+        except ValueError:
+            hits = []
         name = hits[0][0] if hits else None
         if name is None:
             os.execvp(argv[0], argv)
@@ -469,34 +622,49 @@ def cmd_run(args: list[str]) -> int:
     slots = queues[name]["slots"]
     d = qdir(name)
     me = os.getpid()
-    t = {"pid": me, "pstart": proc_starts([me]).get(me), "cmd": " ".join(argv), "cwd": os.getcwd(),
+    pstart = None
+    for _ in range(5):
+        pstart = proc_starts([me]).get(me)
+        if pstart:
+            break
+        time.sleep(0.5)
+    if not pstart:
+        print("tq: cannot read this process's start time with ps; refusing to queue (a ticket without it could "
+              "never be told apart from a dead one)", file=sys.stderr)
+        return 75
+    # pstart/child/cstart in the caller's own locale keep pre-v2 waiters (still running old code) from
+    # pruning this ticket; v2 readers use pstart_c and pgid.
+    t = {"v": 2, "pid": me, "pstart_c": pstart, "pstart": proc_starts([me], dict(os.environ)).get(me), "cmd": " ".join(argv), "cwd": os.getcwd(),
          "who": os.environ.get("TQ_WHO") or who_am_i(), "queued": time.time()}
     path = os.path.join(d, f"{time.time_ns():020d}-{me}.json")
     write_ticket(path, t)
-    child = None
+    state = {"pgid": None, "starting": False, "pending": None}
 
     def on_signal(sig, _frm):
-        if child and child.poll() is None:
-            try:
-                child.send_signal(sig)
-                child.wait(timeout=10)
-            except Exception:
-                pass
+        if state["starting"] and not state["pgid"]:
+            state["pending"] = sig  # the child is being started: stop it as soon as its group is known
+            return
+        for s_ in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s_, signal.SIG_IGN)
+        if state["pgid"]:
+            stop_group(state["pgid"], sig)
+            if group_alive(state["pgid"]):
+                os._exit(128 + sig)  # something survived SIGKILL: keep the ticket, its group keeps it live
         try:
             os.unlink(path)
         except OSError:
             pass
         os._exit(128 + sig)
 
-    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(s, on_signal)
+    for s_ in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s_, on_signal)
     try:
         last = 0.0
         waited_from = time.time()
         while True:
-            live = live_tickets(name)
+            live = live_tickets(name, mine=path)
             files = [x["_file"] for x in live]
-            if path not in files:  # pruned by mistake (e.g. ps hiccup): put it back
+            if path not in files:  # removed by someone else: put it back
                 write_ticket(path, t)
                 continue
             rank = files.index(path)
@@ -511,12 +679,29 @@ def cmd_run(args: list[str]) -> int:
             print(f"tq: {name}: your turn after {fmt_age(waited)}", file=sys.stderr, flush=True)
         env = dict(os.environ, TQ_HOLDING=",".join(holding + [name]))
         t["started"] = time.time()
-        child = subprocess.Popen(argv, env=env)
+        # Own process group, so a signal stops the whole command tree, and the ticket stays live while any of
+        # it runs even if this wrapper is SIGKILLed.
+        state["starting"] = True
+        child = subprocess.Popen(argv, env=env, start_new_session=True)
+        state["pgid"] = child.pid
+        t["pgid"] = child.pid
         t["child"] = child.pid
-        t["cstart"] = proc_starts([child.pid]).get(child.pid)
+        t["cstart"] = proc_starts([child.pid], dict(os.environ)).get(child.pid)
         write_ticket(path, t)
-        rc = child.wait()
-        return rc if rc >= 0 else 128 - rc
+        if state["pending"]:
+            on_signal(state["pending"], None)
+        while True:
+            try:
+                pid, status = os.waitpid(child.pid, 0)
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                return 1
+            if pid == child.pid:
+                break
+        if os.WIFSIGNALED(status):
+            return 128 + os.WTERMSIG(status)
+        return os.WEXITSTATUS(status)
     finally:
         try:
             os.unlink(path)
@@ -573,17 +758,26 @@ def cmd_hook(_args: list[str]) -> int:
         hits = classify(cmd, cwd, queues)
         if not hits:
             return 0
-        name = hits[0][0]
+        names = []
+        for qn, _ in hits:
+            if qn not in names:
+                names.append(qn)
+        name = names[0]
         q = queues[name]
         what = ", ".join(sorted(set(q["kinds"]))) or "heavy runs"
-        wrapped = f"tq run {name} -- bash -c {shlex.quote(cmd)}"
+        sh = os.path.basename(os.environ.get("SHELL") or "")
+        sh = sh if sh in SHELLS else "bash"
+        if len(names) > 1:
+            fix = (f"This command needs several queues ({', '.join(names)}). Split it so each part runs through its own "
+                   f"queue: tq run <queue> -- {sh} -c '<that part>'.")
+        else:
+            fix = f"Run the same command through the queue:\n  tq run {name} -- {sh} -c {shlex.quote(cmd)}"
         reason = (
             f"Queue {name}: only {q['slots']} Claude session(s) at a time may run {what} in this repo, "
-            f"so the laptop isn't overloaded (user rule; skill test-queue). Run the same command through the queue:\n"
-            f"  {wrapped}\n"
+            f"so the laptop isn't overloaded (user rule; skill test-queue). {fix}\n"
             f"It waits for its turn, then runs. If the queue is busy, run it with run_in_background: true so the Bash "
             f"timeout doesn't kill it while it waits. Don't skip the run or work around the queue.\n"
-            f"Now: {describe(name, q['slots'])}"
+            f"Now: " + "; ".join(describe(n, queues[n]["slots"]) for n in names)
         )
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                  "permissionDecisionReason": reason}}))
