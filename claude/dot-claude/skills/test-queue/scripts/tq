@@ -73,7 +73,7 @@ SCRIPT_KINDS = [
 ]
 RUNNERS = {"vitest": "test", "jest": "test", "mocha": "test", "pytest": "test", "tsc": "typecheck",
            "vue-tsc": "typecheck", "eslint": "lint", "biome": "lint", "depcruise": "lint"}
-PREFILTER = re.compile(r"test|tsc|typecheck|type-check|types|lint|build|push|vitest|jest|mocha|eslint|biome|depcruise|spec|e2e")
+PREFILTER = re.compile(r"test|tsc|typecheck|type-check|types|lint|build|push|commit|vitest|jest|mocha|eslint|biome|depcruise|spec|e2e")
 
 
 def strip_heredocs(cmd: str) -> str:
@@ -176,7 +176,7 @@ def positional(args: list[str]) -> list[str]:
 
 
 def kinds_of(argv: list[str]) -> set:
-    """Kinds of heavy work a single simple command does: test, typecheck, lint, build, git-push."""
+    """Kinds of heavy work a single simple command does: test, typecheck, lint, build, git-push, git-commit."""
     a = strip_prefix(argv)
     if not a:
         return set()
@@ -224,6 +224,11 @@ def kinds_of(argv: list[str]) -> set:
             if any(x in ("--no-verify", "--help", "-h") for x in sub):
                 return set()
             return {"git-push"}
+        if rest[i:i + 1] == ["commit"]:
+            sub = rest[i + 1:]
+            if any(x in ("--no-verify", "-n", "--help", "-h", "--dry-run") for x in sub):
+                return set()
+            return {"git-commit"}
     return set()
 
 

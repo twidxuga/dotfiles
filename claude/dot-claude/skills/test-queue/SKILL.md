@@ -1,6 +1,6 @@
 ---
 name: test-queue
-description: Use before running tests, typechecks, pushes with test hooks or any other resource-heavy command in a repo that has a configured queue (check with `tq queues`), or when a Bash command was denied with "Queue <name>". Runs the command through a machine-wide first-come-first-served queue so only one session at a time loads the laptop.
+description: Use before running tests, typechecks, commits or pushes with heavy git hooks or any other resource-heavy command in a repo that has a configured queue (check with `tq queues`), or when a Bash command was denied with "Queue <name>". Runs the command through a machine-wide first-come-first-served queue so only one session at a time loads the laptop.
 ---
 
 # test-queue
@@ -49,6 +49,7 @@ directory. `cd`, `git -C` and `--cwd` count toward the directory.
 | `lint` | `eslint`, `biome`, `depcruise`, `<pm> [run] lint…` |
 | `build` | `<pm> [run] build…`, `turbo build` |
 | `git-push` | `git push` without `--no-verify` (pre-push hooks run the suites) |
+| `git-commit` | `git commit` without `--no-verify`/`-n`/`--dry-run` (for repos whose pre-commit hook lints or typechecks) |
 
 `<pm>` is bun, npm, pnpm or yarn; `bunx`/`npx`/`pnpx` are looked through.
 Heredoc bodies, comment lines and quoted arguments (`grep 'bun test'`) don't

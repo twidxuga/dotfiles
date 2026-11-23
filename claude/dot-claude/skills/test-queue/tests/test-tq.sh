@@ -19,7 +19,7 @@ git -C "$T/repo" worktree add -q "$T/wt" -b wt 2>/dev/null
 git init -q "$T/other"
 mkdir -p "$T/repo/apps/svc"
 cat > "$TQ_CONFIG_DIR/queue-test.json" <<EOF
-{"queues": {"repo-tests": {"description": "test queue", "slots": 1, "repos": ["$T/repo"], "kinds": ["test", "typecheck", "git-push"]}}}
+{"queues": {"repo-tests": {"description": "test queue", "slots": 1, "repos": ["$T/repo"], "kinds": ["test", "typecheck", "git-push", "git-commit"]}}}
 EOF
 
 hook() { # hook CWD COMMAND -> prints deny|allow
@@ -57,7 +57,11 @@ expect deny "$R" "env FOO=1 nohup bunx vitest &"
 expect deny "$R" "ls
 bun run test"
 expect deny "$R" "git -C . push --force-with-lease"
+expect deny "$R" "git add -A && git commit -q -m 'fix: x'"
+expect deny "$O" "git -C $W commit --amend --no-edit"
 # --- hook: allowed
+expect allow "$R" "git commit --no-verify -m wip"
+expect allow "$R" "git log --grep commit"
 expect allow "$O" "bun run test"
 expect allow "$R" "tq run repo-tests -- bun run test"
 expect allow "$R" "cd $R && ~/.claude/skills/test-queue/scripts/tq run repo-tests -- bash -c 'bun test'"
