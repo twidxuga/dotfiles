@@ -50,6 +50,10 @@ Rules and skills are shared with OpenCode via symlinks:
 
 Memory tiers, routing and format are defined in `~/.claude/rules/memory.md`; follow it before writing any memory. Run `ai-memory lint` when the SessionStart hook reports findings.
 
+## Resource queue
+
+- Heavy runs (tests, typechecks, pushes with test hooks) in repos with a configured queue go through `tq run <queue> -- <cmd>` (skill test-queue). A PreToolUse hook refuses unqueued runs; `tq queues` lists the queues, `tq status` shows who is running.
+
 ## Communication Style
 
 - Start work immediately — no "I'll get started" announcements

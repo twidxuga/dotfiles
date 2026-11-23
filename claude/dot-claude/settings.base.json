@@ -59,6 +59,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${HOME}/.claude/skills/test-queue/scripts/tq hook",
+            "timeout": 15
+          }
+        ]
       }
     ],
     "PostToolUse": [
