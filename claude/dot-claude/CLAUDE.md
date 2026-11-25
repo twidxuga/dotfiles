@@ -54,6 +54,10 @@ Memory tiers, routing and format are defined in `~/.claude/rules/memory.md`; fol
 
 - Heavy runs (tests, typechecks, pushes with test hooks) in repos with a configured queue go through `tq run <queue> -- <cmd>` (skill test-queue). A PreToolUse hook refuses unqueued runs; `tq queues` lists the queues, `tq status` shows who is running.
 
+## Other sessions (kbpool)
+
+- Many Claude sessions run on this machine at once. Before digging into an unfamiliar area, `kbpool who <topic>` shows which live session has recent related work (with claude-mem observation ids); `kbpool peers` shows what each is on. Read the observations first; ask the session only if still needed, with one focused SendMessage (skill kbpool). A `kbpool:` hook note means a peer has related work or is editing the same file.
+
 ## Communication Style
 
 - Start work immediately — no "I'll get started" announcements

@@ -91,6 +91,16 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${HOME}/.claude/skills/kbpool/scripts/kbpool hook edit",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "Stop": [
@@ -158,6 +168,15 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${HOME}/.claude/skills/kbpool/scripts/kbpool hook prompt",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "SessionStart": [
@@ -177,6 +196,16 @@
             "type": "command",
             "command": "sh -c 't=$HOME/Scripts/ai-memory/bin/ai-memory; [ -x \"$t\" ] || { echo \"ai-memory missing: run install\" >&2; exit 0; }; exec \"$t\" session-start'",
             "timeout": 15
+          }
+        ]
+      },
+      {
+        "matcher": "startup|resume|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${HOME}/.claude/skills/kbpool/scripts/kbpool hook start",
+            "timeout": 10
           }
         ]
       }
