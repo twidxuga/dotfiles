@@ -12,7 +12,9 @@ needed and why, to message sessions for them, and to keep the standing policy.
 - `~/Scripts/claude-supervisor/bin/attn status`: every live session in one table: window,
   state, how many of its teammates and subagents are working, and whether it needs
   the user (`● …`). "on team" means it is idle but waiting on its own teammates or
-  subagents, which is not waiting on the user. `--json` for details. Start here.
+  subagents, which is not waiting on the user. Under each row, `↳` gives the first line
+  of the session's last reply, or for a busy session what it was asked ("on: …"). Use
+  it for status questions before reading panes. `--json` for details. Start here.
 - `~/Scripts/claude-supervisor/bin/attn list`: sessions that need the user, oldest first,
   with the reason (`permission`, `question`, `waiting`, `finished`), the window
   (`twid:<n> <name>`) and the session's own notification message. Hooks in every
@@ -42,6 +44,14 @@ names, never internal ids.
 - "Reconnect mcphub in all sessions": run `~/Scripts/claude-supervisor/bin/mcp-reconnect`
   (optional server name, default `mcp_hub`). It types `/mcp reconnect` into every
   session with an empty prompt, skips ones with unsent text, and reports each result.
+
+- `bin/watchdog` runs every minute (launchd `dev.claude-supervisor.watchdog`). It types
+  `/mcp reconnect mcp_hub` after mcphub restarts and `/recover` into sessions stuck on
+  an API error once the cause has passed. Check `~/.local/state/claude-supervisor/watchdog.log`
+  before reconnecting or recovering by hand.
+- Slack links: the user sends them with `bin/slack-send` (tmux `C-g C-s` or a Raycast
+  hotkey): it types "<instruction> <link>" into the session they pick. Its log is
+  `~/.local/state/claude-supervisor/slack-send.log`.
 
 ## Standing policy
 

@@ -24,6 +24,7 @@ CLAUDE_HOME=${CLAUDE_HOME:-$HOME/.claude}
 SUP_DIR=${ATTN_SUPERVISOR_DIR:-$(cd "$(dirname "$0")/.." && pwd)}
 SUP_DIR=$(cd "$SUP_DIR" 2>/dev/null && pwd -P || echo "$SUP_DIR")   # ~/Scripts is a symlink
 ATTN_DIR=${ATTN_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-supervisor/attention}
+NOTE_DIR=${ATTN_NOTE_DIR:-$(dirname "$ATTN_DIR")/notes}   # last prompt and last reply per session
 # is directory $1 the supervisor's (or inside it), however it was reached?
 is_sup_dir() {
   local d; d=$(cd "$1" 2>/dev/null && pwd -P) || return 1
@@ -108,6 +109,35 @@ leads() {
   done
 }
 
+# one line of text: first non-empty line, markdown stripped, at most 100 characters
+oneline() {
+  sed -e 's/\*\*//g' -e 's/`//g' -e 's/^[#> -]*//' | awk 'NF { print; exit }' | cut -c1-100
+}
+
+# remember what each session was last asked and last said, for `status`:
+# $NOTE_DIR/<sid>.json = {asked, asked_at, said, said_at}. Kept until the session ends.
+note() {  # $1 = event, $2 = hook input JSON, $3 = session id
+  local f="$NOTE_DIR/$3.json" old text tp
+  mkdir -p "$NOTE_DIR"
+  old=$(cat "$f" 2>/dev/null || echo '{}')
+  case $1 in
+  UserPromptSubmit)
+    text=$(jq -r '.prompt // ""' <<<"$2" | oneline)
+    jq -c --arg t "$text" '.asked = $t | .asked_at = (now|floor)' <<<"$old" ;;
+  Stop)
+    text=$(jq -r '.last_assistant_message // ""' <<<"$2" | oneline)
+    tp=$(jq -r '.transcript_path // ""' <<<"$2")
+    if [ -z "$text" ] && [ -f "$tp" ]; then  # older Claude Code: read the transcript's tail
+      text=$(tail -n 300 "$tp" | jq -rRn '[inputs | fromjson? | select(.type == "assistant")
+          | .message.content | if type == "string" then . else
+            (map(select(.type == "text") | .text) | join("\n")) end
+          | select(test("[[:alnum:]]"))] | last // ""' 2>/dev/null | oneline)
+    fi
+    [ -n "$text" ] || return 0
+    jq -c --arg t "$text" '.said = $t | .said_at = (now|floor)' <<<"$old" ;;
+  esac >"$f.tmp" && mv "$f.tmp" "$f"
+}
+
 hook() {
   local in ev sid cwd reg pane win reason msg ntype
   in=$(cat)
@@ -115,6 +145,10 @@ hook() {
   sid=$(jq -r '.session_id // empty' <<<"$in")
   cwd=$(jq -r '.cwd // empty' <<<"$in")
   [ -n "$sid" ] || return 0
+  case $ev in
+  UserPromptSubmit | Stop) { [ -n "$cwd" ] && is_sup_dir "$cwd"; } || note "$ev" "$in" "$sid" ;;
+  SessionEnd) rm -f "$NOTE_DIR/$sid.json" ;;
+  esac
   case $ev in
   UserPromptSubmit | SessionEnd) clear_session "$sid"; return 0 ;;
   Notification | Stop) ;;
@@ -196,7 +230,7 @@ list() {
 
 status() {
   prune
-  local panes rows=() reg sid pane where st ta tt sa reason need
+  local panes rows=() reg sid pane where st ta tt sa reason need note
   panes=$(t list-panes -a -F '#{pane_id}'$'\t''#{session_name}:#{window_index} #{window_name}' |
           awk -F'\t' '!($1 in seen) || seen[$1] ~ /-popup:/ { seen[$1] = $2 } END { for (p in seen) print p "\t" seen[p] }')
   while IFS= read -r reg; do
@@ -205,31 +239,42 @@ status() {
     where=$(awk -F'\t' -v p="$pane" '$1 == p { print $2 }' <<<"$panes")
     st=$(jq -r '.status // "unknown"' <<<"$reg")
     ta=$(team_active "$sid") tt=$(team_total "$sid") sa=$(subagents_active "$sid")
-    reason=""; [ -e "$ATTN_DIR/$sid.json" ] && reason=$(jq -r .reason "$ATTN_DIR/$sid.json")
+    reason=""; [ -e "$ATTN_DIR/$sid.json" ] && reason=$(jq -r .reason "$ATTN_DIR/$sid.json" 2>/dev/null)
     # needs you: blocked on a prompt, or marked (finished/waiting) with nobody working
     # for it; an idle session you have already visited is just idle
     need=""
     if [ "$st" = waiting ] || [ "$reason" = permission ] || [ "$reason" = question ]; then need=${reason:-waiting}
     elif [ -n "$reason" ] && [ "$ta" -eq 0 ] && [ "$sa" -eq 0 ]; then need=$reason
     fi
+    note=$(jq -c . "$NOTE_DIR/$sid.json" 2>/dev/null || echo '{}')
     rows+=("$(jq -nc --argjson r "$reg" --arg where "${where:-outside tmux}" --arg st "$st" \
       --argjson ta "$ta" --argjson tt "$tt" --argjson sa "$sa" --arg need "$need" \
+      --argjson note "$note" \
       '{name: $r.name, session_id: $r.sessionId, where: $where, state: $st, cwd: $r.cwd,
-        team_working: $ta, team_size: $tt, subagents_working: $sa, needs_you: $need}')")
+        team_working: $ta, team_size: $tt, subagents_working: $sa, needs_you: $need,
+        asked: ($note.asked // ""), asked_at: ($note.asked_at // 0),
+        said: ($note.said // ""), said_at: ($note.said_at // 0)}')")
   done < <(leads | while IFS= read -r l; do
              is_sup_dir "$(jq -r '.cwd // ""' <<<"$l")" || printf '%s\n' "$l"; done)
   local all; all=$(printf '%s\n' "${rows[@]}" | jq -s 'sort_by((.needs_you == "") , .where)')
   if [ "${1:-}" = --json ]; then echo "$all"; return; fi
-  jq -r '.[] | [ (if .needs_you != "" then "● " + .needs_you else "  " +
+  jq -r --argjson now "$(date +%s)" '
+    def ago(t): ($now - t) / 60 | floor | if . < 60 then "\(.)m" else "\(. / 60 | floor)h" end;
+    .[] | [ (if .needs_you != "" then "● " + .needs_you else "  " +
       (if .state == "idle" and (.team_working + .subagents_working) > 0 then "on team" else .state end) end),
       .where, .name,
       ([ (if .team_size > 0 then "team \(.team_working)/\(.team_size) working" else empty end),
          (if .subagents_working > 0 then "\(.subagents_working) subagent(s) working" else empty end)
-       ] | join(", "))] | @tsv' <<<"$all" |
-    while IFS=$'\t' read -r a w n x; do
+       ] | join(", ")),
+      # busy: what it was asked; otherwise: the first line of its last reply
+      (if .state == "busy" and .asked != "" and .asked_at >= .said_at then "on: \(.asked) (\(ago(.asked_at)))"
+       elif .said != "" then "\(.said) (\(ago(.said_at)) ago)" else "-" end)] | join("\u001f")' <<<"$all" |
+    # unit separator, not tab: read collapses empty tab-separated fields
+    while IFS=$'\x1f' read -r a w n x s; do
       # "●" is 3 bytes but one column: widen its field so columns line up
       case $a in "●"*) wa=14 ;; *) wa=12 ;; esac
       printf "%-${wa}s %-34s %-26s %s\n" "$a" "$w" "$n" "$x"
+      [ "$s" = - ] || printf '             ↳ %s\n' "$s"
     done
 }
 

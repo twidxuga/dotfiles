@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Keep Claude sessions working through outages. Runs every minute under launchd.
+
+  watchdog [--dry-run]      one pass: print what it does (or would do)
+  watchdog install          install and start the launchd agent (macOS)
+  watchdog uninstall        stop and remove it
+
+Each pass:
+1. mcphub: when the hub at localhost:37373 has restarted (its pid changed), types
+   `/mcp reconnect mcp_hub` into every session, as each becomes idle with an empty
+   prompt (for up to 30 minutes).
+2. Stuck sessions: a session whose last message is an API error gets `/recover`
+   once the cause has passed:
+   - network, sleep or dropped-connection errors: 2 minutes later;
+   - usage limits: 2 minutes after the reset time the message gives (30 min if none);
+   - login errors: once another session has had a reply since (you logged in).
+   At most 3 tries per session per hour. Only idle sessions with an empty prompt are
+   touched; teammates, background runs and the supervisor never are.
+
+Log: $XDG_STATE_HOME/claude-supervisor/watchdog.log; state: watchdog.json beside it.
+Env (tests): CLAUDE_HOME, WATCHDOG_TMUX, WATCHDOG_HUB_URL, WATCHDOG_HUB_PID (fixed pid),
+WATCHDOG_NOW (epoch seconds).
+"""
+import datetime as dt
+import glob
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SUP_DIR = os.path.realpath(os.path.join(HERE, ".."))
+CLAUDE_HOME = os.environ.get("CLAUDE_HOME", os.path.expanduser("~/.claude"))
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+                         "claude-supervisor")
+STATE = f"{STATE_DIR}/watchdog.json"
+LOG = f"{STATE_DIR}/watchdog.log"
+TMUX = shlex.split(os.environ.get("WATCHDOG_TMUX", "tmux"))
+HUB = os.environ.get("WATCHDOG_HUB_URL", "http://localhost:37373")
+NOW = float(os.environ.get("WATCHDOG_NOW") or time.time())
+LABEL = "dev.claude-supervisor.watchdog"
+DRY = "--dry-run" in sys.argv
+
+
+def log(msg):
+    line = f"{dt.datetime.fromtimestamp(NOW):%Y-%m-%d %H:%M:%S} {'(dry run) ' if DRY else ''}{msg}"
+    print(line)
+    if not DRY:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(line + "\n")
+
+
+def tmux(*a):
+    return subprocess.run([*TMUX, *a], capture_output=True, text=True).stdout
+
+
+def prompt_empty(pane):
+    """Nothing typed at the session's prompt (dim text is Claude's suggestion)."""
+    lines = []
+    for raw in tmux("capture-pane", "-e", "-p", "-t", pane).splitlines():
+        line = re.sub(r"\x1b\[[0-9;]*m", "", re.sub(r"\x1b\[2m.*?\x1b\[0m", "", raw))
+        if line.startswith("❯\xa0"):
+            lines.append(line)
+    return bool(lines) and lines[-1][2:].strip(" \xa0") == ""
+
+
+def type_into(pane, text):
+    if DRY:
+        return
+    tmux("send-keys", "-t", pane, "-l", text)
+    time.sleep(0.3)
+    tmux("send-keys", "-t", pane, "Enter")
+
+
+def sessions():
+    """Live interactive lead sessions in tmux, not the supervisor."""
+    out = []
+    for f in glob.glob(f"{CLAUDE_HOME}/sessions/*.json"):
+        try:
+            d = json.load(open(f))
+            os.kill(int(d["pid"]), 0)
+        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            continue
+        cwd = os.path.realpath(d.get("cwd") or "/")
+        if (d.get("kind") != "interactive" or d.get("agentName") or not d.get("tmux")
+                or (d.get("entrypoint") or "cli") != "cli"
+                or cwd == SUP_DIR or cwd.startswith(SUP_DIR + os.sep)):
+            continue
+        pane = d["tmux"].rsplit(".", 1)[-1]
+        label = tmux("display", "-p", "-t", pane, "#S:#I #W").strip()
+        if label:
+            out.append({**d, "pane": pane, "label": label})
+    return out
+
+
+def ready_to_type(s):
+    return s.get("status") != "busy" and prompt_empty(s["pane"])
+
+
+# ---- 1. mcphub restarts -------------------------------------------------------------
+
+def hub_pid():
+    if os.environ.get("WATCHDOG_HUB_PID"):
+        return os.environ["WATCHDOG_HUB_PID"]
+    port = re.search(r":(\d+)", HUB)
+    r = subprocess.run(["lsof", "-ti", f"tcp:{port.group(1) if port else 37373}", "-sTCP:LISTEN"],
+                       capture_output=True, text=True)
+    return r.stdout.split()[0] if r.stdout.split() else None
+
+
+def hub_ready():
+    try:
+        with urllib.request.urlopen(f"{HUB}/api/health", timeout=3) as r:
+            return json.load(r).get("state") == "ready"
+    except (OSError, ValueError):
+        return False
+
+
+def check_hub(st, live):
+    pid, ready = hub_pid(), hub_ready()
+    if not pid or not ready:
+        if st.get("hub_down_since") is None:
+            st["hub_down_since"] = NOW
+            log(f"mcphub not ready (pid {pid or 'none'})")
+        return
+    if st.pop("hub_down_since", None) is not None:
+        log("mcphub back")
+    if st.get("hub_pid") and st["hub_pid"] != pid:
+        log(f"mcphub restarted (pid {st['hub_pid']} -> {pid}): reconnecting sessions")
+        st["reconnect"] = {s["sessionId"]: NOW for s in live}
+    st["hub_pid"] = pid
+    pending = st.get("reconnect", {})
+    for s in live:
+        since = pending.get(s["sessionId"])
+        if since is None:
+            continue
+        if NOW - since > 1800:
+            log(f"gave up reconnecting {s['label']} (never idle with an empty prompt)")
+        elif ready_to_type(s):
+            type_into(s["pane"], "/mcp reconnect mcp_hub")
+            log(f"/mcp reconnect mcp_hub -> {s['label']}")
+        else:
+            continue
+        del pending[s["sessionId"]]
+    live_ids = {s["sessionId"] for s in live}
+    st["reconnect"] = {k: v for k, v in pending.items() if k in live_ids}
+
+
+# ---- 2. sessions stuck on an API error ---------------------------------------------
+
+def last_message(path):
+    """The transcript's last user or assistant entry (sidechains and meta skipped)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            start = max(0, f.tell() - 400_000)
+            f.seek(start)
+            lines = f.read().decode(errors="ignore").splitlines()[1 if start else 0:]  # skip a cut line
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if d.get("type") in ("user", "assistant") and not d.get("isSidechain") and not d.get("isMeta"):
+            return d
+    return None
+
+
+def text_of(d):
+    c = (d.get("message") or {}).get("content")
+    return c if isinstance(c, str) else " ".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
+
+
+def epoch(ts):
+    return dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+
+
+def reset_time(text, at):
+    """'resets 3pm', 'resets 12:10am', 'resets Nov 27 at 4am' -> epoch seconds, local time."""
+    m = re.search(r"resets (?:([A-Z][a-z]{2}) (\d{1,2}) at )?(\d{1,2})(?::(\d{2}))?\s*([ap]m)", text)
+    if not m:
+        return None
+    mon, day, h, mi, ap = m.groups()
+    h = int(h) % 12 + (12 if ap == "pm" else 0)
+    base = dt.datetime.fromtimestamp(at)
+    if mon:
+        t = dt.datetime.strptime(f"{base.year} {mon} {day} {h} {mi or 0}", "%Y %b %d %H %M")
+        if t.timestamp() < at - 86400:
+            t = t.replace(year=base.year + 1)
+    else:
+        t = base.replace(hour=h, minute=int(mi or 0), second=0, microsecond=0)
+        if t.timestamp() < at:
+            t += dt.timedelta(days=1)
+    return t.timestamp()
+
+
+def check_stuck(st, live):
+    last = {}
+    for s in live:
+        tp = glob.glob(f"{CLAUDE_HOME}/projects/*/{s['sessionId']}.jsonl")
+        last[s["sessionId"]] = last_message(tp[0]) if tp else None
+    # the latest real reply in any session: proof that the account works again
+    ok_at = max((epoch(d["timestamp"]) for d in last.values()
+                 if d and d.get("type") == "assistant" and not d.get("isApiErrorMessage")
+                 and d.get("timestamp")), default=0)
+    tries = st.setdefault("tries", {})
+    for s in live:
+        d = last[s["sessionId"]]
+        if not d or not d.get("isApiErrorMessage") or not d.get("timestamp"):
+            continue
+        at, text, kind = epoch(d["timestamp"]), text_of(d), d.get("error") or ""
+        if kind == "authentication_failed" or "/login" in text:
+            if ok_at <= at:
+                continue  # still logged out
+            due = at
+        elif kind == "rate_limit" or "limit" in text:
+            due = (reset_time(text, at) or at + 1800) + 120
+        else:
+            due = at + 120
+        recent = [t for t in tries.get(s["sessionId"], []) if NOW - t < 3600]
+        if NOW < due or len(recent) >= 3 or (recent and recent[-1] > at):
+            continue  # not yet, too many tries, or already tried for this error
+        if not ready_to_type(s):
+            continue
+        type_into(s["pane"], "/recover")
+        log(f"/recover -> {s['label']} (after: {text[:80]})")
+        tries[s["sessionId"]] = recent + [NOW]
+    live_ids = {s["sessionId"] for s in live}
+    st["tries"] = {k: v for k, v in tries.items() if k in live_ids}
+
+
+# ---- launchd -------------------------------------------------------------------------
+
+def plist_path():
+    return os.path.expanduser(f"~/Library/LaunchAgents/{LABEL}.plist")
+
+
+def install():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    path = os.path.realpath(__file__)
+    env_path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    with open(plist_path(), "w") as f:
+        f.write(f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key><array><string>/usr/bin/python3</string><string>{path}</string></array>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{env_path}</string></dict>
+  <key>StandardErrorPath</key><string>{STATE_DIR}/watchdog.err</string>
+</dict></plist>
+""")
+    uid = os.getuid()
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LABEL}"], capture_output=True)
+    subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", plist_path()], check=True)
+    print(f"installed and started: {plist_path()}\nlog: {LOG}")
+
+
+def uninstall():
+    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
+    if os.path.exists(plist_path()):
+        os.remove(plist_path())
+    print("removed")
+
+
+def main():
+    if "install" in sys.argv[1:]:
+        return install()
+    if "uninstall" in sys.argv[1:]:
+        return uninstall()
+    try:
+        st = json.load(open(STATE))
+    except (OSError, json.JSONDecodeError):
+        st = {}
+    live = sessions()
+    st["last_run"] = {"at": int(NOW), "sessions": len(live)}  # proof it can see tmux
+    check_hub(st, live)
+    check_stuck(st, live)
+    if not DRY:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(STATE + ".tmp", "w") as f:
+            json.dump(st, f)
+        os.replace(STATE + ".tmp", STATE)
+
+
+if __name__ == "__main__":
+    main()

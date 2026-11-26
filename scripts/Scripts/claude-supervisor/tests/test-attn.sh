@@ -162,5 +162,22 @@ ok "install: policy file created" '[ -s "$fake/.config/claude-supervisor/policy.
 echo "keep me" >>"$fake/.config/claude-supervisor/policy.md"; inst
 ok "install: existing policy kept" 'grep -q "keep me" "$fake/.config/claude-supervisor/policy.md"'
 
+# notes: last prompt and last reply per session, shown by `status`
+nd=$(dirname "$ATTN_DIR")/notes
+printf '%s' '{"hook_event_name":"UserPromptSubmit","session_id":"n1","cwd":"/work","prompt":"\n**Check** `#12` please\nmore"}' | "$here/bin/attn" hook
+ok "note: prompt's first line, markdown stripped" '[ "$(jq -r .asked "$nd/n1.json")" = "Check #12 please" ]'
+printf '%s' '{"hook_event_name":"Stop","session_id":"n1","cwd":"/work","last_assistant_message":"## Done: merged\nrest"}' | "$here/bin/attn" hook
+ok "note: reply's first line kept with the prompt" '[ "$(jq -r .said "$nd/n1.json")" = "Done: merged" ] && [ "$(jq -r .asked "$nd/n1.json")" = "Check #12 please" ]'
+tp=$fake/t.jsonl
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Older reply"}]}}' \
+  '{"type":"assistant","message":{"content":[{"type":"text","text":"Final answer here\nmore"}]}}' \
+  '{"type":"assistant","message":{"content":[{"type":"text","text":"·"}]}}' '{"type":"user"}' >"$tp"
+printf '%s' "{\"hook_event_name\":\"Stop\",\"session_id\":\"n2\",\"cwd\":\"/work\",\"transcript_path\":\"$tp\"}" | "$here/bin/attn" hook
+ok "note: transcript fallback takes the last real reply" '[ "$(jq -r .said "$nd/n2.json")" = "Final answer here" ]'
+printf '%s' "{\"hook_event_name\":\"Stop\",\"session_id\":\"n3\",\"cwd\":\"$ATTN_SUPERVISOR_DIR\",\"last_assistant_message\":\"x\"}" | "$here/bin/attn" hook
+ok "note: supervisor not noted" '[ ! -e "$nd/n3.json" ]'
+printf '%s' '{"hook_event_name":"SessionEnd","session_id":"n1","cwd":"/work"}' | "$here/bin/attn" hook
+ok "note: SessionEnd removes it" '[ ! -e "$nd/n1.json" ]'
+
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

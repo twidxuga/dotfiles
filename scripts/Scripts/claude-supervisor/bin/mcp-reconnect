@@ -6,7 +6,7 @@
 Skips the session running this script and any session whose prompt isn't empty
 (text typed, editor or dialog open). Waits for each result and retries once.
 """
-import glob, json, os, subprocess, sys, time
+import glob, json, os, re, subprocess, sys, time
 
 SERVER = sys.argv[1] if len(sys.argv) > 1 else "mcp_hub"
 CMD = f"/mcp reconnect {SERVER}"
@@ -30,7 +30,12 @@ def ancestors():
 
 
 def prompt_empty(pane):
-    lines = [l for l in sh("tmux", "capture-pane", "-p", "-t", pane).splitlines() if l.startswith("❯\xa0")]
+    # Dimmed text after the prompt is Claude's suggestion, not typed input: drop it.
+    lines = []
+    for raw in sh("tmux", "capture-pane", "-e", "-p", "-t", pane).splitlines():
+        l = re.sub(r"\x1b\[[0-9;]*m", "", re.sub(r"\x1b\[2m.*?\x1b\[0m", "", raw))
+        if l.startswith("❯\xa0"):
+            lines.append(l)
     return bool(lines) and lines[-1][2:].strip(" \xa0") == ""
 
 
