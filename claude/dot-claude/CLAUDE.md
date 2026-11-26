@@ -66,5 +66,4 @@ Memory tiers, routing and format are defined in `~/.claude/rules/memory.md`; fol
 - One-word answers are fine when appropriate
 - Never explain code unless asked
 
-@~/Developer/browser-harness/SKILL.md
 @~/.config/ai-private/CLAUDE.md
