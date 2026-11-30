@@ -11,7 +11,9 @@ teammate messages). Each message gets its own heading and a horizontal rule
 between messages. Hook injections and other attachments are left out. Turns
 started by /pin and turns with no assistant output (e.g. /model) are skipped.
 Only the active branch (parentUuid chain from the last entry) is used, so
-/rewind'ed branches are ignored.
+/rewind'ed branches are ignored. The chain is followed across compactions (a
+compact_boundary's logicalParentUuid), so a turn that triggered an auto-compact is
+still found; the compaction summary itself is left out.
 """
 import json
 import re
@@ -42,7 +44,8 @@ def active_branch(entries):
     while cur and cur["uuid"] not in seen:
         seen.add(cur["uuid"])
         chain.append(cur)
-        cur = by_uuid.get(cur.get("parentUuid"))
+        # a compact_boundary starts a new chain; logicalParentUuid links it to the old one
+        cur = by_uuid.get(cur.get("parentUuid") or cur.get("logicalParentUuid"))
     chain.reverse()
     return [e for e in chain if not e.get("isSidechain")]
 
@@ -166,7 +169,7 @@ def turns(chain):
                     if isinstance(b, dict) and b.get("type") == "tool_result":
                         head, body = tool_result(b)
                         cur["msgs"].append((head, ts, body))
-            elif not e.get("isMeta"):
+            elif not e.get("isMeta") and not e.get("isCompactSummary"):
                 s = clean_prompt(text_of(content))
                 if s:
                     cur["msgs"].append(("📨 Message", ts, fence(clip(s, MAX_RESULT_LINES))))
