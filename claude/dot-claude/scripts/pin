@@ -37,6 +37,24 @@ if [ -z "$SID" ]; then
     kill -0 "$pid" 2>/dev/null || continue   # stale registry entry
     SID=$(jq -r .sessionId "$f"); break
   done
+  # a background session (claude --bg) has no pane of its own: the pane shows it through
+  # `claude attach <id|name>`, so resolve that id (short id, session id prefix or name)
+  if [ -z "$SID" ]; then
+    ppid=$(tmux display-message -p -t "$PANE" '#{pane_pid}' 2>/dev/null || true)
+    att=""
+    for c in $ppid $(pgrep -P "${ppid:-0}" 2>/dev/null || true); do
+      att=$(ps -o args= -p "$c" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "attach") { $1 = ""; for (j = 1; j <= i; j++) $j = ""; sub(/^ +/, ""); print; exit } }')
+      [ -n "$att" ] && break
+    done
+    if [ -n "$att" ]; then
+      SID=$(jq -rs --arg a "$att" '
+        [ .[] | select(.kind == "bg") ] as $bg
+        | ([ $bg[] | select(.jobId == $a or (.sessionId | startswith($a))) ]
+           + [ $bg[] | select((.name // "") == $a) ]
+           + [ $bg[] | select((.name // "") | contains($a)) ])
+        | first | .sessionId // empty' "$HOME"/.claude/sessions/*.json 2>/dev/null || true)
+    fi
+  fi
   [ -n "$SID" ] || die "pane $PANE is not a registered Claude session (teammate panes aren't registered)"
 fi
 
