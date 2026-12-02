@@ -272,6 +272,18 @@
       "autoApprove": [],
       "command": "npx",
       "disabled": false
+    },
+    "product-dev": {
+      "autoApprove": [],
+      "disabled": false,
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "${cmd: cat ~/.config/ai-private/mcp/product-dev.url}",
+        "--transport",
+        "http-only"
+      ]
     }
   },
   "nativeMCPServers": {
