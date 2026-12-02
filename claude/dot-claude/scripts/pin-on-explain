@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# pin-on-explain — after an /explain turn ends, pin it (same as tmux C-g C-p) so the
-# answers can be edited in a pane right away. Hook for UserPromptSubmit and Stop.
+# pin-on-explain — after an /explain or /pin turn ends, pin it (same as tmux C-g C-p)
+# so the reply shows in a pane right away. Hook for UserPromptSubmit and Stop.
 #
-#   UserPromptSubmit: a prompt starting with /explain leaves a marker for the session
+#   UserPromptSubmit: a prompt starting with /explain or /pin leaves a marker for the
+#                     session; a bare /pin marks the turn before it (pin -n 1)
 #   Stop:             a marker present -> remove it, run `pin` for this session's pane
 #
 # Set PIN_ON_EXPLAIN=0 to switch it off. The pane is $TMUX_PANE, or for a background
@@ -29,16 +30,19 @@ DIR=${PIN_DIR:-/tmp/claude-pin}
 mark="$DIR/.explain-$sid"
 case $ev in
   UserPromptSubmit)
-    if jq -e '(.prompt // "") | test("^\\s*/explain(\\s|$)")' <<<"$in" >/dev/null 2>&1; then
+    if jq -e '(.prompt // "") | test("^\\s*/pin\\s*$")' <<<"$in" >/dev/null 2>&1; then
+      mkdir -p "$DIR" && echo 1 >"$mark"   # nothing asked: pin the previous turn
+    elif jq -e '(.prompt // "") | test("^\\s*/(explain|pin)(\\s|$)")' <<<"$in" >/dev/null 2>&1; then
       mkdir -p "$DIR" && : >"$mark"
     else
       rm -f "$mark"   # a different prompt came first: nothing to pin
     fi ;;
   Stop)
     [ -e "$mark" ] || exit 0
+    n=$(cat "$mark" 2>/dev/null); n=${n:-0}
     rm -f "$mark"
     # detached, after a moment so the transcript holds the final reply
-    ( sleep 1; "$HERE/pin" -t "$pane" -s "$sid" ) >/dev/null 2>&1 </dev/null &
+    ( sleep 1; "$HERE/pin" -n "$n" -t "$pane" -s "$sid" ) >/dev/null 2>&1 </dev/null &
     ;;
 esac
 exit 0
