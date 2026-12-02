@@ -38,7 +38,7 @@ For each item:
 3. **Why it matters:** what happens, or stays blocked, until they answer.
 4. **Options**, if there are any: lettered, with your recommendation first and
    marked *(recommended)*, plus one line on why.
-5. **An empty answer line** for them to fill in.
+5. **An answer line**: `[R] ` on its own line, for them to type after.
 
 Order the items by urgency: blockers first, then decisions, then offers.
 
@@ -51,7 +51,7 @@ Use exactly this shape, so a reply that quotes it lines up item by item:
 <What it is.> <Why it matters.>
 - a) <option> *(recommended)*: <why>
 - b) <option>
-> **Answer:**
+[R] 
 
 ### 2. <title>
 …

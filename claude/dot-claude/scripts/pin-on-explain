@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# pin-on-explain — after an /explain turn ends, pin it (same as tmux C-g C-p) so the
+# answers can be edited in a pane right away. Hook for UserPromptSubmit and Stop.
+#
+#   UserPromptSubmit: a prompt starting with /explain leaves a marker for the session
+#   Stop:             a marker present -> remove it, run `pin` for this session's pane
+#
+# Set PIN_ON_EXPLAIN=0 to switch it off. The pane is $TMUX_PANE, or for a background
+# session the one pane titled with the session's name; with neither it does nothing.
+set -u
+[ "${PIN_ON_EXPLAIN:-1}" = 0 ] && exit 0
+HERE=$(cd "$(dirname "$0")" && pwd)
+in=$(cat)
+ev=$(jq -r '.hook_event_name // ""' <<<"$in" 2>/dev/null)
+sid=$(jq -r '.session_id // ""' <<<"$in" 2>/dev/null)
+[ -n "$sid" ] || exit 0
+pane=${TMUX_PANE:-}
+if [ -z "$pane" ]; then
+  # a background session (claude --bg) runs outside tmux; the pane viewing it has
+  # the session's name as its title ("✳ <name>")
+  name=$(jq -r --arg s "$sid" 'select(.sessionId == $s) | .name // empty' \
+    "${CLAUDE_HOME:-$HOME/.claude}"/sessions/*.json 2>/dev/null | head -1)
+  [ -n "$name" ] && pane=$(tmux list-panes -a -F '#{pane_id}	#{pane_title}' 2>/dev/null |
+    awk -F '\t' -v n="$name" '{ t = $2; sub(/^[^ ]+ /, "", t) } t == n { print $1 }' |
+    awk 'NR == 1 { p = $0 } END { if (NR == 1) print p }')   # only if exactly one matches
+fi
+[ -n "$pane" ] || exit 0
+DIR=${PIN_DIR:-/tmp/claude-pin}
+mark="$DIR/.explain-$sid"
+case $ev in
+  UserPromptSubmit)
+    if jq -e '(.prompt // "") | test("^\\s*/explain(\\s|$)")' <<<"$in" >/dev/null 2>&1; then
+      mkdir -p "$DIR" && : >"$mark"
+    else
+      rm -f "$mark"   # a different prompt came first: nothing to pin
+    fi ;;
+  Stop)
+    [ -e "$mark" ] || exit 0
+    rm -f "$mark"
+    # detached, after a moment so the transcript holds the final reply
+    ( sleep 1; "$HERE/pin" -t "$pane" -s "$sid" ) >/dev/null 2>&1 </dev/null &
+    ;;
+esac
+exit 0

@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Rename a session's tmux window when you rename the Claude session (/rename).
+
+  name-sync                          one pass
+  name-sync --watch [--session S]    a pass every 2 seconds, in the background
+
+Started by tmuxinator (`on_project_start` in twid.yml) as `--watch --session twid`:
+it detaches, runs once at a time (a second start exits at once), waits up to a
+minute for session S to appear, and exits when S is gone.
+
+One way only: Claude session name -> tmux window name. Renaming the window changes
+nothing, and only renames you make count. Names Claude derives itself never do.
+A session seen for the first time is only recorded, so starting the watcher or a
+session renames nothing.
+
+Which name, per lead pane (registry ~/.claude/sessions/<pid>.json with a tmux pane):
+- a normal session: its registry `name`, when `nameSource` is "user";
+- a pane viewing a background session (`parkedJobId`): the pane title Claude sets
+  ("✳ <name>"), when a live background entry has that name, set by the user.
+Teammates and the supervisor are left alone.
+
+State: $XDG_STATE_HOME/claude-supervisor/name-sync.json; log: name-sync.log beside it;
+lock: name-sync.lock.
+Env (tests): CLAUDE_HOME, NAME_SYNC_TMUX.
+"""
+import datetime as dt
+import fcntl
+import glob
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SUP_DIR = os.path.realpath(os.path.join(HERE, ".."))
+CLAUDE_HOME = os.environ.get("CLAUDE_HOME", os.path.expanduser("~/.claude"))
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+                         "claude-supervisor")
+STATE = f"{STATE_DIR}/name-sync.json"
+LOG = f"{STATE_DIR}/name-sync.log"
+TMUX = shlex.split(os.environ.get("NAME_SYNC_TMUX", "tmux"))
+
+
+def log(msg):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
+
+
+def tmux(*a):
+    return subprocess.run([*TMUX, *a], capture_output=True, text=True).stdout
+
+
+def registry():
+    out = []
+    for f in glob.glob(f"{CLAUDE_HOME}/sessions/*.json"):
+        try:
+            d = json.load(open(f))
+            os.kill(int(d["pid"]), 0)
+        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            continue
+        out.append(d)
+    return out
+
+
+def title_name(title):
+    """'✳ my name' -> 'my name' (the first word is Claude's status glyph)."""
+    parts = title.split(" ", 1)
+    return parts[1].strip() if len(parts) == 2 and not parts[0].isalnum() else None
+
+
+def one_pass(st):
+    panes = {}
+    for line in tmux("list-panes", "-a", "-F",
+                     "#{pane_id}\t#{window_id}\t#{window_name}\t#{pane_title}").splitlines():
+        p = line.split("\t", 3)
+        if len(p) == 4:
+            panes[p[0]] = p[1:]
+    entries = registry()
+    bg_user = {e.get("name") for e in entries
+               if e.get("kind") == "bg" and e.get("nameSource") == "user" and e.get("name")}
+    seen = set()
+    for e in entries:
+        if e.get("kind") != "interactive" or e.get("agentName") or not e.get("tmux"):
+            continue
+        cwd = os.path.realpath(e.get("cwd") or "/")
+        if cwd == SUP_DIR or cwd.startswith(SUP_DIR + os.sep):
+            continue
+        try:
+            wid, pane = e["tmux"].split(":", 1)[1].split(".")
+        except ValueError:
+            continue
+        if pane not in panes or panes[pane][0] != wid:
+            continue  # pane gone, moved, or on another tmux server
+        _, win_name, title = panes[pane]
+        if e.get("parkedJobId"):  # viewing a background session
+            cur = title_name(title)
+            by_user = cur in bg_user
+        else:
+            cur = e.get("name")
+            by_user = e.get("nameSource") == "user"
+        if not cur:
+            continue
+        key = f"{e['pid']}:{pane}"
+        seen.add(key)
+        last = st.get(key)
+        st[key] = cur
+        if last is None or cur == last or not by_user:
+            continue  # first sight, unchanged, or not your rename
+        if win_name != cur:
+            tmux("rename-window", "-t", wid, cur)
+            log(f"window {win_name!r} -> {cur!r} (session renamed)")
+    for k in [k for k in st if k not in seen]:
+        del st[k]
+
+
+def load():
+    try:
+        return json.load(open(STATE))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save(st):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(STATE + ".tmp", "w") as f:
+        json.dump(st, f)
+    os.replace(STATE + ".tmp", STATE)
+
+
+def session_alive(name):
+    return subprocess.run([*TMUX, "has-session", "-t", f"={name}"], capture_output=True).returncode == 0
+
+
+def watch(session):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lock = open(f"{STATE_DIR}/name-sync.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return  # already running
+    try:
+        os.setsid()  # leave tmuxinator's terminal behind
+    except OSError:
+        pass
+    if session:
+        for _ in range(30):
+            if session_alive(session):
+                break
+            time.sleep(2)
+        else:
+            log(f"session {session} never appeared: not watching")
+            return
+        log(f"watching (session {session})")
+    st = load()
+    while True:
+        if session and not session_alive(session):
+            log(f"session {session} gone: stopping")
+            return
+        one_pass(st)
+        save(st)
+        time.sleep(2)
+
+
+def main():
+    args = sys.argv[1:]
+    if "--watch" in args:
+        i = args.index("--session") if "--session" in args else -1
+        return watch(args[i + 1] if 0 <= i < len(args) - 1 else None)
+    st = load()
+    one_pass(st)
+    save(st)
+
+
+if __name__ == "__main__":
+    main()

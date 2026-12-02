@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Type /recover into every live Claude session in tmux.
+
+  recover-all [--dry-run]
+
+Lead sessions only: teammates, the supervisor and sessions outside tmux are skipped,
+and so is a session with unsent text in its prompt (it would be sent with it). A busy
+session gets it queued; it runs when the current turn ends. After 10 seconds, a
+session whose prompt is empty but shows no /recover gets it typed once more.
+"""
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SUP_DIR = os.path.realpath(os.path.join(HERE, ".."))
+CLAUDE_HOME = os.environ.get("CLAUDE_HOME", os.path.expanduser("~/.claude"))
+
+
+def tmux(*a):
+    return subprocess.run(["tmux", *a], capture_output=True, text=True).stdout
+
+
+def prompt_text(pane):
+    """What is typed at the prompt (dim text is Claude's suggestion), or None."""
+    lines = []
+    for raw in tmux("capture-pane", "-e", "-p", "-t", pane).splitlines():
+        line = re.sub(r"\x1b\[[0-9;]*m", "", re.sub(r"\x1b\[2m.*?\x1b\[0m", "", raw))
+        if line.startswith("❯\xa0"):
+            lines.append(line)
+    return lines[-1][2:].strip(" \xa0") if lines else None
+
+
+def sessions():
+    out = {}
+    for f in glob.glob(f"{CLAUDE_HOME}/sessions/*.json"):
+        try:
+            d = json.load(open(f))
+            os.kill(int(d["pid"]), 0)
+        except (OSError, ValueError, KeyError, json.JSONDecodeError):
+            continue
+        if d.get("kind") != "interactive" or d.get("agentName") or not d.get("tmux"):
+            continue
+        cwd = os.path.realpath(d.get("cwd") or "/")
+        if cwd == SUP_DIR or cwd.startswith(SUP_DIR + os.sep):
+            continue
+        wid, pane = d["tmux"].split(":", 1)[1].split(".")
+        got = tmux("display", "-p", "-t", pane, "#{window_id}\t#S:#I #W").rstrip("\n").split("\t")
+        if len(got) == 2 and got[0] == wid:
+            out[pane] = (got[1], d.get("status"))
+    return out
+
+
+def send(pane):
+    tmux("send-keys", "-t", pane, "-l", "/recover")
+    time.sleep(0.4)
+    tmux("send-keys", "-t", pane, "Enter")
+
+
+def main():
+    dry = "--dry-run" in sys.argv
+    sent = {}
+    for pane, (label, status) in sorted(sessions().items(), key=lambda x: x[1][0]):
+        typed = prompt_text(pane)
+        if typed:
+            print(f"SKIP   {label} (unsent text in its prompt)")
+            continue
+        note = " (busy: queued)" if status == "busy" else ""
+        if not dry:
+            send(pane)
+        sent[pane] = label + note
+    if not dry:
+        time.sleep(10)
+    for pane, label in sent.items():
+        if not dry and prompt_text(pane) == "" and "/recover" not in tmux(
+                "capture-pane", "-p", "-t", pane, "-S", "-40"):
+            send(pane)
+            print(f"RESENT {label}")
+        else:
+            print(f"{'WOULD ' if dry else 'SENT   '}{label}")
+
+
+if __name__ == "__main__":
+    main()

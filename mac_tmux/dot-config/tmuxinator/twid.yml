@@ -12,7 +12,9 @@ root: ~/
 # Project hooks
 
 # Runs on project start, always
-# on_project_start: command
+# name-sync: renames a window when you /rename its Claude session. It detaches, runs
+# once at a time and exits when the twid session ends (~/Scripts/claude-supervisor).
+on_project_start: nohup ~/Scripts/claude-supervisor/bin/name-sync --watch --session twid >/dev/null 2>&1 &
 
 # Run on project start, the first time
 # on_project_first_start: command

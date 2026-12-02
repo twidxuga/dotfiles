@@ -45,13 +45,17 @@ names, never internal ids.
   (optional server name, default `mcp_hub`). It types `/mcp reconnect` into every
   session with an empty prompt, skips ones with unsent text, and reports each result.
 
+- "Recover all sessions": run `~/Scripts/claude-supervisor/bin/recover-all` (`--dry-run` to
+  preview). It types /recover into every lead session, queues it in busy ones, skips
+  ones with unsent text, and retypes it once where it didn't take.
 - `bin/watchdog` runs every minute (launchd `dev.claude-supervisor.watchdog`). It types
   `/mcp reconnect mcp_hub` after mcphub restarts and `/recover` into sessions stuck on
   an API error once the cause has passed. Check `~/.local/state/claude-supervisor/watchdog.log`
   before reconnecting or recovering by hand.
-- Slack links: the user sends them with `bin/slack-send` (tmux `C-g C-s` or a Raycast
-  hotkey): it types "<instruction> <link>" into the session they pick. Its log is
-  `~/.local/state/claude-supervisor/slack-send.log`.
+- `bin/name-sync` (started by tmuxinator `on_project_start` in twid.yml, every 2 s while
+  the twid session lives): when the user renames a Claude session (/rename), it renames
+  that session's tmux window to match. One way only; derived names and hand-renamed
+  windows are left alone. Log: `~/.local/state/claude-supervisor/name-sync.log`.
 
 ## Standing policy
 

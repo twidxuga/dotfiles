@@ -81,6 +81,15 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${HOME}/.claude/scripts/pin-on-explain",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
@@ -135,6 +144,15 @@
             "type": "command",
             "command": "${HOME}/.claude/skills/kbpool/scripts/kbpool hook prompt",
             "timeout": 10
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${HOME}/.claude/scripts/pin-on-explain",
+            "timeout": 5
           }
         ]
       }
