@@ -284,6 +284,18 @@
         "--transport",
         "http-only"
       ]
+    },
+    "product": {
+      "autoApprove": [],
+      "disabled": false,
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "${cmd: cat ~/.config/ai-private/mcp/product.url}",
+        "--transport",
+        "http-only"
+      ]
     }
   },
   "nativeMCPServers": {
