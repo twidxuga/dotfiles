@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# approve URL TIMEOUT — open an AWS SSO device-code approval URL in the dedicated Chrome
+# profile and click AWS's own confirm/allow buttons (approve.py). Prints "RESULT: <r>":
+# approved · idp-login (the IdP shows a sign-in form) · timeout:<host> · error:<why>.
+#
+# approve --setup — open that profile visibly (on this Mac's screen) at the IdP, so you can
+# sign in once; close the window when done.
+#
+# Chrome: a separate instance with its own profile (AWS_SSO_CHROME_DIR, default
+# ~/.local/share/aws-sso-chrome) and DevTools port (AWS_SSO_CHROME_PORT, default 9334),
+# headless unless AWS_SSO_HEADLESS=0. A separate profile needs no "Allow remote debugging"
+# click, and keeps the clicker away from your everyday browser. It is stopped afterwards.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+CHROME=${AWS_SSO_CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}
+DIR=${AWS_SSO_CHROME_DIR:-$HOME/.local/share/aws-sso-chrome}
+PORT=${AWS_SSO_CHROME_PORT:-9334}
+IDP_URL=${AWS_SSO_IDP_URL:-https://accounts.google.com/}
+mkdir -p "$DIR"
+
+if [ "${1:-}" = --setup ]; then
+  echo "Opening the dedicated AWS-login Chrome on this Mac's screen. Sign in to your identity"
+  echo "provider there (tick 'stay signed in' if offered), then quit that Chrome window (Cmd-Q)."
+  "$CHROME" --user-data-dir="$DIR" --no-first-run --no-default-browser-check "$IDP_URL" >/dev/null 2>&1
+  exit 0
+fi
+
+URL=${1:?url} TIMEOUT=${2:-120}
+case $URL in https://*) ;; http://127.0.0.1:*) [ "${AWS_SSO_TEST:-}" = 1 ] || { echo "RESULT: error:not an https url"; exit 0; } ;; *) echo "RESULT: error:not an https url"; exit 0 ;; esac
+headless=(); [ "${AWS_SSO_HEADLESS:-1}" = 1 ] && headless=(--headless=new)
+# a headless Chrome says "HeadlessChrome" in its user agent; IdPs may treat that as a new device
+ua=$("$CHROME" --version 2>/dev/null | awk '{ print $NF }')
+"$CHROME" "${headless[@]}" --user-data-dir="$DIR" --remote-debugging-port="$PORT" \
+  --remote-debugging-address=127.0.0.1 --no-first-run --no-default-browser-check \
+  ${ua:+--user-agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$ua Safari/537.36"} \
+  about:blank >/dev/null 2>&1 &
+cpid=$!
+name="aws-sso-$$"
+# browser-harness's source dir (its admin.restart_daemon stops the daemon cleanly)
+HARNESS=${AWS_SSO_HARNESS_DIR:-$HOME/Developer/browser-harness}
+HPY=$(sed -n '1s/^#!//p' "$(command -v browser-harness)" 2>/dev/null); HPY=${HPY:-python3}
+stop() {
+  # the browser-harness daemon for this run, then this Chrome
+  BU_NAME=$name "$HPY" -c "import sys; sys.path.insert(0, '$HARNESS'); from admin import restart_daemon; restart_daemon('$name')" >/dev/null 2>&1
+  kill "$cpid" 2>/dev/null; sleep 0.5; kill -9 "$cpid" 2>/dev/null
+  rm -f "/tmp/bu-$name.log" "/tmp/bu-$name.sock" "/tmp/bu-$name.pid"
+  true
+}
+trap stop EXIT
+ws=""
+for _ in $(seq 40); do
+  ws=$(curl -s -m 2 "http://127.0.0.1:$PORT/json/version" | sed -n 's/.*"webSocketDebuggerUrl": *"\([^"]*\)".*/\1/p')
+  [ -n "$ws" ] && break
+  kill -0 "$cpid" 2>/dev/null || { echo "RESULT: error:chrome did not start (is the profile open elsewhere?)"; exit 0; }
+  sleep 0.25
+done
+[ -n "$ws" ] || { echo "RESULT: error:no devtools endpoint on port $PORT"; exit 0; }
+AWS_SSO_URL=$URL AWS_SSO_APPROVE_TIMEOUT=$TIMEOUT BU_NAME=$name BU_CDP_WS=$ws \
+  browser-harness -c "$(cat "$HERE/approve.py")" 2>&1 | grep '^RESULT: ' | tail -1 | grep . ||
+  echo "RESULT: error:browser step failed"

@@ -1,0 +1,5 @@
+#!/bin/sh
+# capture-url FILE URL — a $BROWSER for `aws sso login`: write the URL to FILE instead of
+# opening it. Always exit 0, else the CLI falls back to the default browser.
+[ -n "${2:-}" ] && printf '%s\n' "$2" >"$1" 2>/dev/null
+exit 0
