@@ -3,7 +3,7 @@
 # device-code login by itself while you are still signed in to the identity provider.
 #
 #   aws-sso-login [--profile P | --sso-session S] [--timeout SECS]
-#   aws-sso-login setup [--sso-session S]   open the dedicated Chrome, visible, to sign in once
+#   aws-sso-login setup                     open the dedicated Chrome, visible, to sign in once
 #   aws-sso-login status [--profile P | --sso-session S]
 #
 # If `aws sts get-caller-identity` works, it does nothing. Otherwise it runs
@@ -37,6 +37,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# setup only opens the dedicated Chrome: no profile or session needed
+[ "$CMD" = setup ] && exec "$APPROVE" --setup
+
 mkdir -p "$STATE"
 log() { printf '%s %s session=%s profile=%s caller=%s\n' "$(date '+%F %T')" "$1" "$SESSION" "$PROFILE" \
   "${CLAUDE_CODE_SESSION_ID:-pid $PPID}" >>"$STATE/log"; }
@@ -55,7 +58,6 @@ live() { "$AWS" sts get-caller-identity --profile "$PROFILE" >/dev/null 2>&1; }
 
 case $CMD in
   status) if live; then echo "logged in ($SESSION)"; exit 0; else echo "not logged in ($SESSION)"; exit 2; fi ;;
-  setup) exec "$APPROVE" --setup ;;
 esac
 
 live && exit 0
