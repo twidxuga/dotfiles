@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests for kbpool. Everything runs on temporary dirs: a fake session registry, a synthetic
-# claude-mem database, fake transcripts and state. Never touches ~/.claude or ~/.claude-mem.
+# Tests for kbpool. Everything runs on temporary dirs: a fake session registry, fake
+# transcripts, a fake prompt history and temp state. Never touches ~/.claude.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 KB="$HERE/../scripts/kbpool"
@@ -9,7 +9,7 @@ PIDS=()
 cleanup() { for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done; rm -rf "$T"; }
 trap cleanup EXIT
 
-export KBPOOL_REGISTRY="$T/sessions" KBPOOL_MEMDB="$T/mem.db" KBPOOL_PROJECTS="$T/projects" \
+export KBPOOL_REGISTRY="$T/sessions" KBPOOL_PROJECTS="$T/projects" KBPOOL_HISTORY="$T/history.jsonl" \
        KBPOOL_STATE="$T/state" KBPOOL_EXCLUDE_CWD="$T/observer" KBPOOL_COOLDOWN_MIN=0
 unset KBPOOL_OFF KBPOOL_DEBUG; [ -n "${KBPOOL_TEST_DEBUG:-}" ] && export KBPOOL_DEBUG=1
 export CLAUDE_CODE_SESSION_ID=self-0000
@@ -37,51 +37,56 @@ register() {
     "$3" "$2" "$4" "$1" "$5" $((NOWMS-7200000)) $((NOWMS-60000)) "$st" > "$KBPOOL_REGISTRY/$3.json"
 }
 
-# ---------------------------------------------------------------- fixture: database
-python3 - "$KBPOOL_MEMDB" "$NOWMS" <<'PY'
-import sqlite3, sys
-db = sqlite3.connect(sys.argv[1]); now = int(sys.argv[2])
-db.executescript("""
-create table sdk_sessions (id integer primary key, content_session_id text, memory_session_id text, project text);
-create table observations (id integer primary key, memory_session_id text, project text, text text, type text,
-  title text, subtitle text, facts text, narrative text, concepts text, files_read text, files_modified text,
-  created_at_epoch integer);
-create virtual table observations_fts using fts5(title, subtitle, narrative, text, facts, concepts,
-  content='observations', content_rowid='id');
-create table session_summaries (id integer primary key, memory_session_id text, request text, investigated text,
-  learned text, completed text, next_steps text, created_at_epoch integer);
-create table user_prompts (id integer primary key, content_session_id text, prompt_number integer,
-  prompt_text text, created_at_epoch integer);
-""")
-def sess(cs, ms): db.execute("insert into sdk_sessions(content_session_id, memory_session_id, project) values (?,?,'p')", (cs, ms))
-def obs(ms, title, sub="", ago_min=10, files="[]"):
-    db.execute("insert into observations(memory_session_id, project, type, title, subtitle, narrative, facts, concepts,"
-               " files_modified, created_at_epoch) values (?,?,?,?,?,?,?,?,?,?)",
-               (ms, "p", "discovery", title, sub, "", "", "", files, now - ago_min * 60000))
-def prompt(cs, text, ago_min=5):
-    db.execute("insert into user_prompts(content_session_id, prompt_number, prompt_text, created_at_epoch) values (?,?,?,?)",
-               (cs, 1, text, now - ago_min * 60000))
-# 40 background sessions using only everyday words: these words must not count as a domain
-for i in range(40):
-    sess("bg-%02d" % i, "m-bg-%02d" % i)
-    obs("m-bg-%02d" % i, "Merge approval today for deploy review", "quick check of the pipeline status today")
-    prompt("bg-%02d" % i, "please check the merge approval today and deploy quick")
-# peer A: partner credentials work
-sess("sess-aaaa", "m-a")
-obs("m-a", "Marisol sandbox partner credentials created in production", "sandbox account for marisol, file on desktop")
-obs("m-a", "Zanzibar ledger reconciliation mismatch found", "ledger totals differ", ago_min=60 * 24 * 5)  # old
-obs("m-a", "Merge approval today for deploy review", "")
-db.execute("insert into session_summaries(memory_session_id, request, completed, next_steps, created_at_epoch) values"
-           " ('m-a','Create sandbox credentials for Marisol','Created and wrote the file','none',?)", (now - 600000,))
-prompt("sess-aaaa", "set up the prod sandbox credentials for marisol")
-prompt("sess-aaaa", "<task-notification>noise</task-notification>", ago_min=1)
-# peer B: keycloak logout work
-sess("sess-bbbb", "m-b")
-obs("m-b", "Keycloak logout redirect storm fixed by disabling revokeRefreshToken", "logout redirected to keycloak page")
-prompt("sess-bbbb", "why are users redirected to the keycloak page on logout")
-db.commit()
-db.execute("insert into observations_fts(observations_fts) values ('rebuild')")
-db.commit()
+# ---------------------------------------------------------------- fixture: history and transcripts
+# transcript writer: lines of "kind|minutes ago|text" (kind u = prompt, a = reply, t = ai title,
+# c = custom title, n = injected notification, m = teammate message, r = tool result)
+python3 - "$T" "$NOWMS" <<'PY'
+import json, sys, time
+T, now = sys.argv[1], int(sys.argv[2])
+def ts(ago_min): return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime((now - ago_min * 60000) / 1000))
+def line(kind, ago, text):
+    if kind == "u": return {"type": "user", "message": {"role": "user", "content": text}, "timestamp": ts(ago)}
+    if kind == "a": return {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}, "timestamp": ts(ago)}
+    if kind == "t": return {"type": "ai-title", "aiTitle": text}
+    if kind == "c": return {"type": "custom-title", "customTitle": text}
+    if kind == "n": return {"type": "user", "message": {"role": "user", "content": "<task-notification>%s</task-notification>" % text}, "timestamp": ts(ago)}
+    if kind == "m": return {"type": "user", "message": {"role": "user", "content": "Another Claude session sent a message: <teammate-message>%s</teammate-message>" % text}, "timestamp": ts(ago)}
+    if kind == "r": return {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": text}]}, "toolUseResult": {"x": 1}, "timestamp": ts(ago)}
+def transcript(sid, rows):
+    with open("%s/projects/proj/%s.jsonl" % (T, sid), "w") as f:
+        for r in rows: f.write(json.dumps(line(*r)) + "\n")
+# prompt history: 40 background sessions using only everyday words, plus the peers' own prompts
+with open(T + "/history.jsonl", "w") as f:
+    for i in range(40):
+        f.write(json.dumps({"display": "please check the merge approval today and deploy quick pipeline status",
+                            "sessionId": "bg-%02d" % i, "timestamp": now - 3600000}) + "\n")
+    for sid, text in (("sess-aaaa", "set up the prod sandbox credentials for marisol"),
+                      ("sess-bbbb", "why are users redirected to the keycloak page on logout"),
+                      ("sess-cccc", "migrate the billing cron to buildkite")):
+        f.write(json.dumps({"display": text, "sessionId": sid, "timestamp": now - 600000}) + "\n")
+# peer A: partner credentials work; an old item outside the 48h window
+transcript("sess-aaaa", [
+    ("u", 60 * 24 * 5, "look into the zanzibar ledger reconciliation mismatch"),
+    ("a", 60 * 24 * 5, "Zanzibar ledger reconciliation: the ledger totals differ by one refund."),
+    ("u", 30, "set up the prod sandbox credentials for marisol"),
+    ("r", 29, "tool output"),
+    ("a", 20, "Created the Marisol sandbox partner credentials in production and wrote the file to the desktop."),
+    ("n", 1, "noise"),
+    ("m", 1, "hello from a teammate"),
+])
+# peer B: keycloak logout work, with a custom title
+transcript("sess-bbbb", [
+    ("u", 50, "why are users redirected to the keycloak page on logout"),
+    ("a", 40, "Keycloak logout redirect storm: fixed by disabling revokeRefreshToken on the client."),
+    ("c", 39, "Keycloak logout redirect"),
+])
+# peer C: owns billing by its role; recent work is unrelated
+transcript("sess-cccc", [
+    ("u", 180, "migrate the billing cron to buildkite"),
+    ("t", 179, "Billing cron migration"),
+    ("u", 10, "what is the status now"),
+    ("a", 9, "Nothing new: both watches are quiet."),
+])
 PY
 
 # ---------------------------------------------------------------- fixture: sessions
@@ -90,23 +95,15 @@ spawn PTM "claude --agent-id helper@team"; spawn POBS claude; spawn PREUSE claud
 sleep 0.3
 register "partner-creds" sess-aaaa "$PA" "$T/repo" busy
 register "keycloak-logout" sess-bbbb "$PB" "$T/repo" idle
-register "transcript-only" sess-cccc "$PC" "$T/other" idle
+register "cron-owner" sess-cccc "$PC" "$T/other" idle
 register "me" self-0000 "$PSELF" "$T/repo" busy
 register "a-teammate" sess-tttt "$PTM" "$T/repo" busy
 register "observer" sess-oooo "$POBS" "$T/observer/x" idle
 register "reused-pid" sess-rrrr "$PREUSE" "$T/repo" idle "Mon Jan 1 00:00:00 2001"
 printf '{"pid":999999,"sessionId":"sess-dead","cwd":"/","name":"dead","status":"idle","procStart":"x"}\n' > "$KBPOOL_REGISTRY/999999.json"
 echo 'not json' > "$KBPOOL_REGISTRY/garbage.json"
-# transcript for the session claude-mem knows nothing about
-cat > "$KBPOOL_PROJECTS/proj/sess-cccc.jsonl" <<'J'
-{"type":"user","message":{"role":"user","content":"migrate the billing cron to buildkite"},"timestamp":"TS_3H_AGO"}
-{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"x"}]},"toolUseResult":{"x":1}}
-{"type":"ai-title","aiTitle":"Billing cron migration"}
-J
-TS=$(python3 -c 'import time; print(time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time()-3*3600)))')
-sed -i.bak "s/TS_3H_AGO/$TS/" "$KBPOOL_PROJECTS/proj/sess-cccc.jsonl" && rm -f "$KBPOOL_PROJECTS/proj/sess-cccc.jsonl.bak"
 
-"$KB" index >/dev/null
+out=$("$KB" index); has "$out" "from 43 sessions' prompts" "index: built from the prompt history"
 
 # ---------------------------------------------------------------- peers
 out=$("$KB" peers)
@@ -118,37 +115,50 @@ hasnt "$out" "a-teammate" "peers: excludes teammates"
 hasnt "$out" "observer" "peers: excludes observer sessions"
 hasnt "$out" "reused-pid" "peers: pid reused (start time differs) is not live"
 hasnt "$out" "dead" "peers: dead pid is not live"
-has   "$out" "asked: set up the prod sandbox credentials for marisol" "peers: last real prompt"
-hasnt "$out" "task-notification" "peers: injected prompts skipped"
-has   "$out" "Marisol sandbox partner credentials" "peers: recent observation"
-has   "$out" "done:  Created and wrote the file" "peers: latest summary"
-has   "$out" "migrate the billing cron to buildkite (3h ago)" "peers: transcript fallback prompt, UTC timestamp"
-has   "$out" "title: Billing cron migration" "peers: transcript fallback title"
+has   "$out" "asked: set up the prod sandbox credentials for marisol (30m ago)" "peers: last real prompt, UTC timestamp"
+has   "$out" "said:  Created the Marisol sandbox partner credentials" "peers: last reply"
+hasnt "$out" "task-notification" "peers: injected notifications skipped"
+hasnt "$out" "hello from a teammate" "peers: teammate messages are not prompts"
+has   "$out" "role:  look into the zanzibar ledger" "peers: role is the first prompt"
+has   "$out" "title: Keycloak logout redirect" "peers: custom title"
+has   "$out" "title: Billing cron migration" "peers: ai title"
 json=$("$KB" peers --json)
 has   "$json" '"name": "partner-creds"' "peers --json"
+has   "$json" '"role": "migrate the billing cron to buildkite"' "peers --json: role"
 
-# ---------------------------------------------------------------- show
+# ---------------------------------------------------------------- digest: incremental, reset on rewrite
+printf '%s\n' '{"type":"user","message":{"role":"user","content":"rotate the marisol credentials again"},"timestamp":"'"$(python3 -c 'import time; print(time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()))')"'"}' \
+  >> "$KBPOOL_PROJECTS/proj/sess-aaaa.jsonl"
 out=$("$KB" show partner)
-has   "$out" "#" "show: lists observations with ids"
+has   "$out" "asked: rotate the marisol credentials again" "digest: appended lines picked up"
+has   "$out" "set up the prod sandbox credentials for marisol" "digest: earlier items kept"
 has   "$out" "session sess-aaaa" "show: prints session id"
-out=$("$KB" show sess-bbbb)
-has   "$out" "keycloak-logout" "show: by session id prefix"
+cp "$KBPOOL_PROJECTS/proj/sess-cccc.jsonl" "$T/c.bak"
+printf '%s\n' '{"type":"user","message":{"role":"user","content":"brand new start"},"timestamp":"2026-01-01T00:00:00.000Z"}' > "$KBPOOL_PROJECTS/proj/sess-cccc.jsonl"
+out=$("$KB" show cron-owner); has "$out" "brand new start" "digest: a rewritten (shorter) transcript is re-read"
+cp "$T/c.bak" "$KBPOOL_PROJECTS/proj/sess-cccc.jsonl"
+out=$("$KB" show sess-bbbb); has "$out" "keycloak-logout" "show: by session id prefix"
 out=$("$KB" show zzz 2>&1); has "$out" "no live session matches" "show: unknown name"
 register "keycloak-two" sess-bbb2 "$PC" "$T/other" idle   # temporarily two keycloak-*; reuses PC's pid file
 out=$("$KB" show keycloak 2>&1); has "$out" "ambiguous" "show: ambiguous prefix"
-register "transcript-only" sess-cccc "$PC" "$T/other" idle
+register "cron-owner" sess-cccc "$PC" "$T/other" idle
 
 # ---------------------------------------------------------------- who
 out=$("$KB" who marisol sandbox credentials)
 has   "$out" "partner-creds" "who: finds the peer with matching work"
-has   "$out" "Marisol sandbox partner credentials" "who: evidence line"
-hasnt "$out" "keycloak-logout" "who: unrelated peer not listed"
-out=$("$KB" who merge approval today deploy)
+has   "$out" "Marisol sandbox partner credentials" "who: evidence snippet"
+hasnt "$out" "keycloak-logout ·" "who: unrelated peer not listed"
+out=$("$KB" who merge approval today deploy pipeline)
 hasnt "$out" "partner-creds ·" "who: everyday words alone match nobody"
 out=$("$KB" who zanzibar ledger reconciliation)
-has   "$out" "No live peer has recent work" "who: old observations outside the window"
+hasnt "$out" 'said: "Zanzibar' "who: old items outside the window"
 out=$("$KB" who --all zanzibar ledger reconciliation)
-has   "$out" "partner-creds" "who --all: searches whole history"
+has   "$out" 'Zanzibar ledger reconciliation' "who --all: searches the whole digest"
+out=$("$KB" who billing cron)
+has   "$out" "cron-owner" "who: finds the owner by its role and title"
+has   "$out" "owns: name/title/role mention" "who: says it matched the role"
+out=$("$KB" who what is cron-owner doing on the move)
+has   "$out" "your text names this session" "who: name mentioned"
 out=$(CLAUDE_CODE_SESSION_ID=sess-aaaa "$KB" who marisol sandbox credentials)
 hasnt "$out" "partner-creds ·" "who: never lists the asking session"
 
@@ -169,14 +179,21 @@ has   "$out" 'SendMessage' "hook prompt: says how to ask"
 python3 -c 'import json,sys; json.loads(sys.argv[1])' "$out" && ok || bad "hook prompt: output is valid JSON"
 out=$(hp "can you create sandbox credentials for marisol on the partner api today")
 empty "$out" "hook prompt: repeated prompt (loop tick) is skipped"
-out=$(hp "marisol needs new sandbox credentials again please")
-empty "$out" "hook prompt: same observation not pushed twice"
+out=$(KBPOOL_COOLDOWN_MIN=45 hp "marisol needs new sandbox credentials again please")
+empty "$out" "hook prompt: the same peer is not pushed again within the cooldown"
 out=$(hp "please check the merge approval today and deploy quick now")
 empty "$out" "hook prompt: everyday words do not nudge"
 out=$(hp "logout keycloak")
 empty "$out" "hook prompt: very short prompts skipped"
 out=$(hp "users get redirected to a keycloak page after logout, what is going on")
 has   "$out" 'keycloak-logout' "hook prompt: second topic, second peer"
+out=$(hp "the billing cron needs to move off the old runner, can you plan it")
+has   "$out" 'cron-owner' "hook prompt: the session that owns it by role"
+has   "$out" 'its name/role mention' "hook prompt: says why"
+out=$(hp "please ask keycloak-logout what it found about the redirects")
+has   "$out" 'your prompt names this session' "hook prompt: a session named in the prompt"
+out=$(hp "<task-notification>keycloak logout redirect finished</task-notification> with more words")
+empty "$out" "hook prompt: injected notifications are not prompts"
 out=$(printf '{"session_id":"self-0000","cwd":"%s","prompt":"why do users get redirected to keycloak after logout again"}' "$T/observer/x" | "$KB" hook prompt)
 empty "$out" "hook prompt: silent inside observer sessions"
 out=$(KBPOOL_OFF=1 hp "users redirected keycloak logout loop one more time today")
@@ -185,14 +202,13 @@ empty "$out" "hook prompt: KBPOOL_OFF"
 out=$(printf '{"session_id":"self-0000","cwd":"%s","prompt":"fresh: redirected to keycloak after logout, any ideas"}' "$T/repo" \
       | ( exec -a "claude --agent-id x@y" bash -c "\"$KB\" hook prompt; true" ))
 empty "$out" "hook prompt: silent inside teammates"
-# stale/missing index: no inline build, builds in the background
-mv "$KBPOOL_STATE/spread.json" "$KBPOOL_STATE/spread.saved"
-rm -f "$KBPOOL_STATE/seen/self-0000.json"
+# missing index: built inline from the history (it is small)
+rm -f "$KBPOOL_STATE/spread.json" "$KBPOOL_STATE/seen/self-0000.json"
 out=$(hp "sandbox credentials for marisol, brand new question")
-empty "$out" "hook prompt: no index yet means no nudge (not a slow inline build)"
-for i in $(seq 1 50); do [ -f "$KBPOOL_STATE/spread.json" ] && break; sleep 0.1; done
-[ -f "$KBPOOL_STATE/spread.json" ] && ok || bad "hook prompt: index rebuilt in the background"
-[ ! -f "$KBPOOL_STATE/spread.lock" ] && ok || { sleep 1; [ ! -f "$KBPOOL_STATE/spread.lock" ] && ok || bad "index lock released"; }
+has   "$out" "partner-creds" "hook prompt: missing index is rebuilt inline"
+[ -f "$KBPOOL_STATE/spread.json" ] && ok || bad "hook prompt: index saved"
+out=$(printf '{"session_id":"self-0000","prompt":"sandbox credentials for marisol, a new thing entirely"}' | KBPOOL_HISTORY="$T/nope" KBPOOL_STATE="$T/state2" "$KB" hook prompt)
+empty "$out" "hook prompt: no prompt history, no output"
 
 # ---------------------------------------------------------------- hook: edit
 R1="$T/repo"; git init -q "$R1"; mkdir -p "$R1/svc/src"; echo x > "$R1/svc/src/a.ts"
@@ -224,14 +240,17 @@ has   "$out" "edited: svc/src/a.ts" "peers: card lists edited files"
 # ---------------------------------------------------------------- hook: start, fail-open
 out=$(printf '{"session_id":"self-0000","cwd":"%s"}' "$T/repo" | "$KB" hook start)
 has   "$out" "3 other Claude sessions are live" "hook start: peer count"
-has   "$out" "partner-creds" "hook start: names"
-out=$(echo 'garbage' | KBPOOL_MEMDB="$T/nope.db" "$KB" hook prompt; echo "rc=$?")
+has   "$out" 'cron-owner' "hook start: names"
+has   "$out" 'cron-owner\" (idle): Billing cron migration; lately: what is the status now' "hook start: title and last ask per session"
+has   "$out" 'partner-creds\" (busy): look into the zanzibar ledger reconciliation mismatch; lately: rotate the marisol' "hook start: role when there is no title"
+has   "$out" 'ask it first with SendMessage' "hook start: says to ask the owner"
+out=$(echo 'garbage' | "$KB" hook prompt; echo "rc=$?")
 has   "$out" "rc=0" "hook: garbage input exits 0"
 hasnt "$out" "Traceback" "hook: no traceback"
-out=$(printf '{"session_id":"self-0000","prompt":"sandbox credentials for marisol, a new thing entirely"}' | KBPOOL_MEMDB="$T/nope.db" "$KB" hook prompt)
-empty "$out" "hook prompt: no database, no output"
 out=$(printf '{"session_id":"self-0000","cwd":"/","tool_input":{"file_path":"/dev/null/x"}}' | KBPOOL_STATE=/dev/null/s "$KB" hook edit; echo "rc=$?")
 has   "$out" "rc=0" "hook edit: unwritable state exits 0"
+out=$(printf '{"session_id":"self-0000","cwd":"/","prompt":"sandbox credentials for marisol and the keycloak logout"}' | KBPOOL_STATE=/dev/null/s "$KB" hook prompt; echo "rc=$?")
+has   "$out" "rc=0" "hook prompt: unwritable state exits 0"
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

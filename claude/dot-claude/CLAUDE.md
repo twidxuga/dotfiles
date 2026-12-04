@@ -56,7 +56,7 @@ Memory tiers, routing and format are defined in `~/.claude/rules/memory.md`; fol
 
 ## Other sessions (kbpool)
 
-- Many Claude sessions run on this machine at once. Before digging into an unfamiliar area, `kbpool who <topic>` shows which live session has recent related work (with claude-mem observation ids); `kbpool peers` shows what each is on. Read the observations first; ask the session only if still needed, with one focused SendMessage (skill kbpool). A `kbpool:` hook note means a peer has related work or is editing the same file.
+- Many Claude sessions run on this machine at once, each named for what it owns. Before digging into an unfamiliar area, `kbpool who <topic>` shows which live session owns it (by name or role) or has recent related work, with the lines that matched; `kbpool peers` shows what each is on. If one owns it or clearly knows it, ask it first with one focused SendMessage (skill kbpool). A `kbpool:` note at session start lists who is for what; one on a prompt names a session that owns or knows the topic; one on an edit means a peer is changing the same file.
 
 ## Communication Style
 

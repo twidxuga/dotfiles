@@ -1,6 +1,6 @@
 ---
 name: kbpool
-description: Use to find out what the other live Claude sessions on this machine are working on and which of them knows about a topic, before digging into an unfamiliar area, when a "kbpool:" hook note names a peer session, when another session's message asks you something, or when the user asks what the other sessions are doing. Shows each session's current work, ranks sessions by related recent work, and sets out how to ask and answer between sessions with SendMessage.
+description: Use to find out what the other live Claude sessions on this machine are for and working on, and which of them owns or knows about a topic, before digging into an unfamiliar area, when a "kbpool:" hook note names a peer session, when another session's message asks you something, or when the user asks what the other sessions are doing. Shows each session's role and current work, ranks sessions by ownership and related recent work, and sets out how to ask and answer between sessions with SendMessage.
 ---
 
 # kbpool
@@ -19,28 +19,31 @@ session tokens, go stale, and get forgotten. Instead:
 - **A directory you pull, derived on read.** Each session's card is built when you
   ask, from data that already exists:
   - the session registry: name, cwd, busy or idle;
-  - claude-mem's per-turn summaries, observations and user prompts;
-  - the transcript, when claude-mem has nothing for that session;
+  - its transcript: title, role (the first thing it was asked), recent prompts
+    and replies;
   - a one-line focus, if the session set one.
-- **Who knows what.** `kbpool who` searches live sessions' recent claude-mem
-  observations and returns the matching observations as evidence. You read the
-  evidence first and ask only if you still need to.
-- **A push only on a strong signal.** Hooks speak up in two cases, at most once
-  per topic:
-  - a prompt shares rare terms with another session's recent work;
-  - you edit a file another live session edited in the last few hours.
+- **Who owns what, who knows what.** Sessions are named for what they own
+  ("watcher", "PRD 11", "test runtime"). `kbpool who` ranks live sessions by
+  ownership (the topic is in their name, title, focus or role, or you named the
+  session) and by related prompts and replies in the last 48h, and shows the
+  lines that matched.
+- **A push when it matters.** Hooks speak up:
+  - at session start: the list of live sessions and what each is for;
+  - on a prompt that names a session, matches what one owns, or shares rare
+    terms with its recent work (once per topic, at most every 45 min per peer);
+  - when you edit a file another live session edited in the last few hours.
 - **Asking uses the built-in channel.** That's `SendMessage` to the session's
   name, which already handles delivery, throttling and loop limits.
 
 ## Commands
 
 ```bash
-kbpool peers                 # one card per live session: status, last ask, latest turn, recent work, edited files
-kbpool show NAME             # fuller card: last 5 asks, 3 turns, 12 observations with ids
-kbpool who TOPIC...          # sessions ranked by related work in the last 48h, with observation ids
-kbpool who --all TOPIC...    # the same over each session's whole history
-kbpool focus "one line"      # say what you are on (shown on your card); --clear removes it
-kbpool index                 # rebuild the term-weight index now (hooks refresh it every 12h)
+kbpool peers                 # one card per live session: status, title, role, last ask, last reply, edited files
+kbpool show NAME             # fuller card: last 5 asks and 3 replies
+kbpool who TOPIC...          # sessions ranked by ownership and related work in the last 48h, with the matching lines
+kbpool who --all TOPIC...    # the same over everything kbpool has digested from each transcript
+kbpool focus "one line"      # say what you are on (shown on your card and matched as ownership); --clear removes it
+kbpool index                 # rebuild the word-weight index now (refreshed every 6h on use)
 ```
 
 NAME matches the session name exactly, by prefix, by substring, or as a session id
@@ -49,10 +52,11 @@ prefix.
 ## Asking another session
 
 1. Run `kbpool who <topic>`, or use the session a hook note named.
-2. **Read before you ask.** Fetch the listed observation ids with claude-mem's
-   `get_observations`. Often the answer is already there and nobody is interrupted.
-3. Ask only if you still need to. Send `SendMessage` to the session's name with
-   one self-contained question:
+2. **Ask the owner first.** If a session owns the area (its name or role says so),
+   ask it before working things out yourself: it holds context you'd re-derive.
+   If it only touched the topic in passing, the matched lines may already answer
+   you; `kbpool show NAME` shows more.
+3. Send `SendMessage` to the session's name with one self-contained question:
    - what you are doing;
    - what you already know;
    - exactly what you need.
@@ -78,23 +82,22 @@ prefix.
 - When a hook note shows a live session is about to collide with you (same file),
   or you learn something its card shows it needs right now, send it one short
   message.
-- Otherwise don't push. Your work lands in claude-mem anyway, and that is what
-  `who` searches.
+- Otherwise don't push. Your transcript is what `who` searches.
 
 ## Focus
 
-`kbpool focus "<what you're on>"` is optional. Set it when you start a distinct
-task, especially one with no claude-mem record yet (a new session, or one
-claude-mem isn't capturing). It's one line, and you don't need to keep it
-current; `kbpool focus --clear` removes it when you're done.
+`kbpool focus "<what you're on>"` is optional. Set it when you take on a distinct
+area your session name doesn't already say: it shows on your card and counts as
+ownership in `who` and in prompt notes. It's one line, and you don't need to keep
+it current; `kbpool focus --clear` removes it when you're done.
 
 ## Hook notes
 
 | Note | Meaning | Do |
 |---|---|---|
-| `kbpool: another live session has recent work related to this prompt` | Shared rare terms with a peer's last 48h of observations | Read the ids if they look relevant; ask if still needed; otherwise ignore |
+| `kbpool: another live session may already own or know this` | The prompt names a peer, matches its name/title/focus/role, or shares rare terms with its last 48h of prompts and replies | Ask it first with SendMessage unless clearly unrelated |
 | `kbpool: <file> is also being changed by another live session` | A peer edited the same repo file, in this or another worktree, in the last 4h | Same working tree: coordinate now, you may overwrite each other. Another worktree: tell it if both changes head for the same branch or PR |
-| `kbpool: N other Claude sessions are live` (session start) | Who else is running | Nothing; `kbpool peers` when useful |
+| `kbpool: N other Claude sessions are live` (session start) | Who else is running and what each is for | Keep it in mind: ask the owner when your work reaches its area |
 
 The hooks are silent in teammates and in claude-mem's observer sessions. A
 repeated prompt (a loop or cron tick) is never matched twice.
@@ -103,22 +106,25 @@ repeated prompt (a loop or cron tick) is never matched twice.
 
 - **Registry.** `~/.claude/sessions/<pid>.json`. A session is live while its pid
   runs with the recorded start time. Teammates and observer sessions are left out.
-- **claude-mem.** `~/.claude-mem/claude-mem.db`, opened read-only. Observations
-  arrive a few minutes after the work, and some sessions aren't captured at all.
-  Those sessions show their transcript's last prompt and title instead.
+- **Transcript digests.** `~/.local/state/kbpool/digest/<session>.json`: each
+  session's title, role (first real prompt) and last 300 prompts and replies.
+  Only bytes appended since the last read are parsed, so a hook costs well
+  under 0.1s (about 0.4s on the very first read of all sessions). Injected
+  messages (task notifications, teammate and cross-session messages) are not
+  counted as prompts.
 - **Edit log.** `~/.local/state/kbpool/edits/<session>.jsonl`, written by the
   PostToolUse hook. Each entry has the path, repo top, path within the repo and
   git common dir, so all worktrees of a repo count as one repo. Lockfiles are
   ignored. Sessions are tracked from the moment the hook was installed.
-- **Term weights.** `~/.local/state/kbpool/spread.json` records, for each word,
-  the share of sessions over the last 30 days whose observations or prompts use it.
+- **Word weights.** `~/.local/state/kbpool/spread.json` records, for each word,
+  the share of sessions over the last 30 days whose prompts use it (from the
+  prompt history `~/.claude/history.jsonl`).
   - A word most sessions use (today, merge, approval) carries no weight. A word
     few use (a customer, a service, an error) does.
-  - The index is rebuilt in the background every 12h. `kbpool index` forces a
-    rebuild.
+  - Rebuilt on use when older than 6h (under a second). `kbpool index` forces it.
 - **Hook behaviour.** Hooks fail open: an error prints nothing. A hook stops itself
   after `KBPOOL_HOOK_TIMEOUT` seconds (default 8).
-  - **Prompt nudge:** about 30–70 ms typical.
+  - **Prompt note:** under 0.1 s typical.
   - **Edit hook:** one `git rev-parse` per edited file.
 - **Off switches.**
   - `KBPOOL_OFF=1` silences the hooks for one command.
@@ -128,6 +134,6 @@ repeated prompt (a loop or cron tick) is never matched twice.
   - `KBPOOL_EDIT_HOURS` (4)
   - `KBPOOL_COOLDOWN_MIN` (45), per peer, for prompt nudges
   - `KBPOOL_RARE_WEIGHT` (3.5)
-  - `KBPOOL_NUDGE_SCORE` (8)
-- **Tests.** `tests/test-kbpool.sh` runs on a fake registry, a synthetic claude-mem
-  database and temp state.
+  - `KBPOOL_NUDGE_SCORE` (8), recent work; `KBPOOL_ID_NUDGE_SCORE` (5), ownership
+- **Tests.** `tests/test-kbpool.sh` runs on a fake registry, fake transcripts, a
+  fake prompt history and temp state.
