@@ -139,6 +139,16 @@ out=$("$KB" show cron-owner); has "$out" "brand new start" "digest: a rewritten 
 cp "$T/c.bak" "$KBPOOL_PROJECTS/proj/sess-cccc.jsonl"
 out=$("$KB" show sess-bbbb); has "$out" "keycloak-logout" "show: by session id prefix"
 out=$("$KB" show zzz 2>&1); has "$out" "no live session matches" "show: unknown name"
+hasnt "$out" "Not running" "show: unknown name has no ended session either"
+# an ended session (transcript with a custom title, no live registry entry)
+printf '%s\n' '{"type":"user","message":{"role":"user","content":"fix the switching bugs"},"cwd":"/work/apps","timestamp":"2026-12-01T10:00:00.000Z"}' \
+  '{"type":"custom-title","customTitle":"old-owner"}' > "$KBPOOL_PROJECTS/proj/sess-ended.jsonl"
+out=$("$KB" show old-owner 2>&1); rc=$?
+has   "$out" "Not running: only live sessions can be asked" "show: ended session is reported as not running"
+has   "$out" "session sess-ended" "show: ended session's id for resuming"
+has   "$out" "/work/apps" "show: ended session's directory"
+[ $rc = 1 ] && ok || bad "show: ended session exits 1"
+out=$("$KB" show partner 2>&1); hasnt "$out" "Not running" "show: live session is not reported as ended"
 register "keycloak-two" sess-bbb2 "$PC" "$T/other" idle   # temporarily two keycloak-*; reuses PC's pid file
 out=$("$KB" show keycloak 2>&1); has "$out" "ambiguous" "show: ambiguous prefix"
 register "cron-owner" sess-cccc "$PC" "$T/other" idle

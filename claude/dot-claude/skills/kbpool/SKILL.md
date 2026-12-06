@@ -51,6 +51,15 @@ prefix.
 
 ## Asking another session
 
+**Only live sessions can be asked or given work.** SendMessage reaches running
+sessions only. A memory note or an old message that names a session as the owner
+of something ("billing-fixes owns code changes") goes stale when that session
+ends. Before routing work to a named session, run `kbpool show NAME`: if it says
+"Not running", tell the user (it shows how to resume it), find a live owner with
+`kbpool who`, or do the work yourself. Never tell the user to send work to a
+session you haven't checked is running.
+
+
 1. Run `kbpool who <topic>`, or use the session a hook note named.
 2. **Ask the owner first.** If a session owns the area (its name or role says so),
    ask it before working things out yourself: it holds context you'd re-derive.

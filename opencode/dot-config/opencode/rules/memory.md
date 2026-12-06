@@ -20,6 +20,7 @@
 - One fact per file, with frontmatter `name`, `description`, `metadata.type`.
 - Update an existing file before creating one; keep `MEMORY.md` in step (one line per file); link with `[[name]]`.
 - A `*conflicted copy*` file: merge it into the original by hand, then delete the copy.
+- A note that routes work to a named session ("session X owns Y") goes stale when that session ends. Before acting on one, check the session is live (`kbpool show X`); if it ended, tell the user and update the note.
 
 ## Guard and the personal marker
 - The Claude Code `guard` hook refuses a write that matches an org term outside that org's store. The message names the org and where to write instead.

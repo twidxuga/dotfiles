@@ -662,13 +662,78 @@ def cmd_show(argv):
         print("usage: kbpool show NAME", file=sys.stderr)
         return 2
     peers = live_sessions()
-    r, err = find_peer(peers, " ".join(argv))
+    query = " ".join(argv)
+    r, err = find_peer(peers, query)
     if not r:
         print(err, file=sys.stderr)
+        if err.startswith("no live session"):
+            ended = ended_sessions(query)
+            if ended:
+                print("\nNot running: only live sessions can be asked or given work (SendMessage reaches no one "
+                      "else). Recently ended session%s with that name:" % ("" if len(ended) == 1 else "s"), file=sys.stderr)
+                for name, sid, cwd, mtime in ended[:3]:
+                    print('  "%s" · last active %s ago · %s · session %s' % (name, age(mtime * 1000), tilde(cwd), sid),
+                          file=sys.stderr)
+                print("Tell the user. They can resume it (`claude --resume <session>`, or the find-session skill), "
+                      "or you can do the work here; `kbpool who <topic>` finds a live session that owns it now.",
+                      file=sys.stderr)
         return 1
     print("\n".join(card(r, full=True)))
     print("  session %s · tmux %s" % (r["sessionId"], r.get("tmux") or "-"))
     return 0
+
+
+ENDED_DAYS = float(E.get("KBPOOL_ENDED_DAYS", "30"))
+
+
+def ended_sessions(query):
+    """[(name, session id, cwd, mtime)] for transcripts of the last N days whose custom title
+    matches query (exactly, then by prefix, then by substring), newest first. Not live ones."""
+    q = norm_name(query)
+    if not q:
+        return []
+    live = {r["sessionId"] for r in live_sessions()}
+    since = NOW - ENDED_DAYS * 86400
+    found = []
+    try:
+        dirs = os.listdir(PROJECTS)
+    except OSError:
+        return []
+    for d in dirs:
+        dp = os.path.join(PROJECTS, d)
+        try:
+            names = os.listdir(dp)
+        except OSError:
+            continue
+        for fn in names:
+            if not fn.endswith(".jsonl") or fn[:-6] in live:
+                continue
+            p = os.path.join(dp, fn)
+            try:
+                mt = os.path.getmtime(p)
+                if mt < since:
+                    continue
+                with open(p, "rb") as f:          # titles are rewritten near the end; check the tail first
+                    f.seek(0, 2); size = f.tell(); f.seek(max(0, size - 262144))
+                    tail = f.read().decode("utf-8", "replace")
+            except OSError:
+                continue
+            titles = re.findall(r'"customTitle":"((?:[^"\\]|\\.)*)"', tail)
+            if not titles:
+                continue
+            title = titles[-1]
+            n = norm_name(title)
+            rank_ = 0 if n == q else 1 if n.startswith(q) else 2 if q in n else None
+            if rank_ is None:
+                continue
+            cwd = None
+            m = re.search(r'"cwd":"((?:[^"\\]|\\.)*)"', tail)
+            if m:
+                cwd = m.group(1)
+            found.append((rank_, -mt, title, fn[:-6], cwd or "", mt))
+    found.sort()
+    best = found[0][0] if found else None
+    return [(t, sid, cwd, mt) for r_, _, t, sid, cwd, mt in found if r_ == best]
 
 
 def evidence_line(kind, txt, ms, covered):
