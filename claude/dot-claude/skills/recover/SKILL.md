@@ -17,8 +17,8 @@ User note, if any: `$ARGUMENTS`
 
 - Read back from the end of the conversation. Find the last user request, how far
   you got, and any tool call that has no result or ended in an error.
-- Read the work-state lists (`work_state_read`, includeClosed=false) and any plan
-  file you were executing. Items marked `doing` are suspects.
+- Check this session's task list, if it keeps one, and any plan file you were
+  executing. Tasks still in progress are suspects.
 - Note any mid-turn user message you hadn't addressed yet. It still counts.
 
 ## 2. Name the cause, because it decides the response
@@ -78,7 +78,7 @@ An interrupted call may have succeeded before the error came back.
 
 Carry on with the remaining work in its original order, under the same
 permissions and constraints as before. An interruption doesn't widen what you
-may do. Update work-state items as they finish.
+may do. Mark tasks done as they finish.
 
 ## 6. Report
 
