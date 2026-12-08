@@ -134,5 +134,24 @@ config.keys = {
  },
 }
 
+-- Open URLs that terminal programs hand to $BROWSER (~/Scripts/url-forward).
+-- url-forward emits OSC 1337 SetUserVar=open-url=<base64(url)>; whichever WezTerm
+-- shows the pane opens it. Over SSH that is the laptop's WezTerm (its own config);
+-- here, on the Mac, this opens it in the Mac's default browser. http(s) only, and
+-- the url is passed as one argv (never a shell string). A repeat of the same url
+-- within 2s is dropped so several windows attached to one session open it once.
+local last_open_url, last_open_at = nil, 0
+wezterm.on("user-var-changed", function(window, pane, name, value)
+  if name ~= "open-url" or not value:match("^https?://") then
+    return
+  end
+  local now = os.time()
+  if value == last_open_url and (now - last_open_at) < 2 then
+    return
+  end
+  last_open_url, last_open_at = value, now
+  wezterm.background_child_process({ "/usr/bin/open", value })
+end)
+
 -- and finally, return the configuration to wezterm
 return config
