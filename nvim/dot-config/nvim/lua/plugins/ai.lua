@@ -149,6 +149,8 @@ return {
       -- meter, so nvim's memory grows without bound (3 GB/day here, 50 GB after 5 days).
       -- Remove once the issue is fixed upstream.
       local Job = require("plenary.job")
+      -- Stop plenary job readers looping on "cannot resume dead coroutine" (see that file).
+      require("config.plenary-job-guard")
       local orig_new = Job.new
       Job.new = function(self, o)
         if
