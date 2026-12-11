@@ -226,7 +226,6 @@
     "command": "ccstatusline"
   },
   "enabledPlugins": {
-    "superpowers@claude-plugins-official": true,
     "typescript-lsp@claude-plugins-official": true,
     "buildkite@buildkite-skills": true
   },
