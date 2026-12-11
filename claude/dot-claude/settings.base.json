@@ -227,17 +227,10 @@
   },
   "enabledPlugins": {
     "superpowers@claude-plugins-official": true,
-    "claude-mem@thedotmack": false,
     "typescript-lsp@claude-plugins-official": true,
     "buildkite@buildkite-skills": true
   },
   "extraKnownMarketplaces": {
-    "thedotmack": {
-      "source": {
-        "source": "github",
-        "repo": "thedotmack/claude-mem"
-      }
-    },
     "claude-hud": {
       "source": {
         "source": "github",
