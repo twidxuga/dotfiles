@@ -75,7 +75,7 @@ if [[ -n "$SSH_CONNECTION" ]]; then
   export BROWSER="$HOME/Scripts/url-forward"
   export GH_BROWSER="$HOME/Scripts/url-forward"
   git config --global web.browser url-forward 2>/dev/null
-  git config --global browser.url-forward.cmd "$HOME/Scripts/url-forward %s" 2>/dev/null
+  git config --global browser.url-forward.cmd "~/Scripts/url-forward %s" 2>/dev/null
 fi
 
 # tmux aliases
