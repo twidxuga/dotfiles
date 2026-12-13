@@ -14,10 +14,10 @@ loop it, or run it again unasked.
 
 - CHANNEL: a name (`eng-x` or `#eng-x`) or an ID (`C0...`).
 - `--dry-run` only counts the unread threads per channel.
-- Prints the unread count, then `threads marked: N; still unread: M`. Exit 0 when
-  nothing is left unread, 1 if some still are, 2 on a setup error (bad channel
-  name, missing login).
-- About 30–60s whatever the count; most of it is reading Slack's Threads view.
+- Prints the unread count per pass, then `threads marked: N`. Exit 2 on a setup
+  error (bad channel name, missing login), else 0.
+- About 1–2 minutes whatever the count; most of it is reading Slack's Threads
+  view. Replies posted while it runs stay unread: that's expected, don't rerun.
 
 ## Why not the Slack MCP tool
 
@@ -40,6 +40,6 @@ don't hunt for tokens elsewhere.
   `latest_reply` and the `ts` of its `unread_replies`. `latest_replies` in the
   view can be stale (it equals the last-read point), and marking up to it
   changes nothing while still returning `ok`.
-- The Threads view pages by `current_ts`; one pass can miss threads, so the
-  script repeats (up to 6 rounds) until a pass finds none. That is one run, not
-  a loop over time.
+- The Threads view pages by `current_ts`, and one pass can skip some threads, so
+  the script makes exactly two passes. Don't add more: in busy agent channels
+  every extra pass just chases replies posted meanwhile.
