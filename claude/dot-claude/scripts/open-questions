@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""open-questions: keep sessions from blocking on the AskUserQuestion dialog.
+
+  open-questions hook          PreToolUse hook on AskUserQuestion (reads the hook JSON on stdin)
+  open-questions show [SID]    print this session's recorded questions (or session SID's)
+  open-questions done [SID]    mark them all answered (moves the file aside)
+
+The hook saves the questions to ~/.claude/state/open-questions/<session id>.md and
+denies the dialog, telling Claude to carry on with its best judgement; /explain lists
+them later. A question whose text starts with "BLOCKING:" is let through, except in
+monitoring sessions (name or role mentions watch/monitor), which never get the dialog.
+"""
+import json, os, re, sys, time, glob
+
+DIR = os.path.expanduser(os.environ.get('OPEN_QUESTIONS_DIR', '~/.claude/state/open-questions'))
+REG = os.path.expanduser(os.environ.get('CLAUDE_SESSIONS_DIR', '~/.claude/sessions'))
+MONITOR = re.compile(r'watch|monitor', re.I)
+
+
+def registry_by_sid(sid):
+    for f in glob.glob(os.path.join(REG, '*.json')):
+        try:
+            d = json.load(open(f))
+        except Exception:
+            continue
+        if d.get('sessionId') == sid:
+            return d
+    return {}
+
+
+def own_sid():
+    """Walk up the process tree to the Claude process that has a registry entry."""
+    pid = os.getpid()
+    for _ in range(12):
+        f = os.path.join(REG, '%d.json' % pid)
+        if os.path.exists(f):
+            try:
+                return json.load(open(f)).get('sessionId')
+            except Exception:
+                return None
+        try:
+            pid = int(os.popen('ps -o ppid= -p %d' % pid).read().strip() or 0)
+        except ValueError:
+            return None
+        if pid <= 1:
+            return None
+    return None
+
+
+def path_for(sid):
+    return os.path.join(DIR, '%s.md' % sid)
+
+
+def hook():
+    try:
+        data = json.load(sys.stdin)
+    except Exception:
+        return 0
+    sid = data.get('session_id') or 'unknown'
+    qs = (data.get('tool_input') or {}).get('questions') or []
+    reg = registry_by_sid(sid)
+    label = ' '.join(str(reg.get(k, '')) for k in ('name', 'role'))
+    monitoring = bool(MONITOR.search(label))
+    blocking = any(str(q.get('question', '')).lstrip().upper().startswith('BLOCKING:') for q in qs)
+    if blocking and not monitoring:
+        return 0  # genuinely blocking: let the dialog open
+
+    os.makedirs(DIR, exist_ok=True)
+    stamp = time.strftime('%Y-%m-%d %H:%M')
+    lines = []
+    for q in qs:
+        lines.append('### %s (%s)' % (q.get('header') or 'Question', stamp))
+        lines.append(str(q.get('question', '')).strip())
+        for i, o in enumerate(q.get('options') or []):
+            desc = (' - ' + o['description']) if o.get('description') else ''
+            lines.append('- %s) %s%s' % ('abcdefgh'[i] if i < 8 else i, o.get('label', ''), desc))
+        lines.append('')
+    with open(path_for(sid), 'a') as fh:
+        fh.write('\n'.join(lines) + '\n')
+
+    why = ('this is a monitoring session, which never stops for the user'
+           if monitoring else 'the user does not want sessions to stop on questions')
+    reason = (
+        "Not shown to the user (%s). The question is recorded in %s and /explain will list it. "
+        "Carry on now: take your recommended option, or your best judgement, note the "
+        "assumption in one line of your reply, and keep working. Only if no safe choice exists "
+        "(an irreversible or outward-facing action that needs the user's approval), skip that "
+        "step and continue with everything else. In a non-monitoring session, a question that "
+        "truly cannot wait may be asked again with its text starting \"BLOCKING:\"."
+        % (why, path_for(sid)))
+    print(json.dumps({'hookSpecificOutput': {
+        'hookEventName': 'PreToolUse',
+        'permissionDecision': 'deny',
+        'permissionDecisionReason': reason}}))
+    return 0
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ''
+    if cmd == 'hook':
+        return hook()
+    if cmd in ('show', 'done'):
+        sid = sys.argv[2] if len(sys.argv) > 2 else own_sid()
+        if not sid:
+            print('could not find this session id; pass it as an argument', file=sys.stderr)
+            return 2
+        p = path_for(sid)
+        if not os.path.exists(p):
+            print('No recorded questions.' if cmd == 'show' else 'Nothing to mark.')
+            return 0
+        if cmd == 'show':
+            sys.stdout.write(open(p).read())
+        else:
+            os.rename(p, p[:-3] + '.answered-%d.md' % int(time.time()))
+            print('Marked answered.')
+        return 0
+    print(__doc__)
+    return 2
+
+
+sys.exit(main())

@@ -26,6 +26,11 @@ summary:
 Leave out anything already answered, dropped, or that you can decide yourself.
 Before listing an item as unanswered, check the user's later messages.
 If a work-state list or plan file records pending decisions, include those too.
+Also run `~/.claude/scripts/open-questions show`: it prints the questions this
+session recorded instead of opening the question dialog (a hook stops that
+dialog so sessions keep working). Include each one that is still open, with the
+choice the session made meanwhile if you know it. After the user answers them,
+run `~/.claude/scripts/open-questions done`.
 
 ## Write
 
