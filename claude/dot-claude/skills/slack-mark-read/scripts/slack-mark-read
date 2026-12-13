@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Mark every unread thread (and the channel itself) as read in the given Slack channels.
+
+Usage: slack-mark-read [--dry-run] CHANNEL [CHANNEL...]
+  CHANNEL is a name (with or without #) or an ID (C...).
+Needs SLACK_MCP_XOXC_TOKEN and SLACK_MCP_XOXD_TOKEN in the environment
+(a browser-session login, the same one the Slack MCP server uses). Never prints them.
+"""
+import json, os, sys, time, urllib.request, urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
+
+def die(msg): print(msg, file=sys.stderr); sys.exit(2)
+try:
+    TOKEN, COOKIE = os.environ['SLACK_MCP_XOXC_TOKEN'], os.environ['SLACK_MCP_XOXD_TOKEN']
+except KeyError:
+    die('SLACK_MCP_XOXC_TOKEN / SLACK_MCP_XOXD_TOKEN are not set in this shell')
+
+def call(method, **params):
+    params['token'] = TOKEN
+    data = urllib.parse.urlencode(params).encode()
+    for attempt in range(6):
+        req = urllib.request.Request('https://slack.com/api/' + method, data=data,
+                                     headers={'Cookie': 'd=' + urllib.parse.quote(COOKIE, safe='%')})
+        try:
+            r = json.load(urllib.request.urlopen(req, timeout=30))
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                time.sleep(int(e.headers.get('Retry-After', '5'))); continue
+            raise
+        if r.get('error') == 'ratelimited':
+            time.sleep(5); continue
+        return r
+    return {'ok': False, 'error': 'ratelimited'}
+
+def resolve(names):
+    want = {n.lstrip('#'): n for n in names}
+    ids = {n: n for n in want if n[:1] in 'CG' and n[1:].isalnum() and n.upper() == n}
+    rest = {n for n in want if n not in ids}
+    cursor = ''
+    while rest:
+        r = call('conversations.list', types='public_channel,private_channel', limit=1000,
+                 exclude_archived='true', cursor=cursor)
+        if not r.get('ok'): die('conversations.list: %s' % r.get('error'))
+        for c in r['channels']:
+            if c['name'] in rest: ids[c['name']] = c['id']; rest.discard(c['name'])
+        cursor = r.get('response_metadata', {}).get('next_cursor', '')
+        if not cursor: break
+    if rest: die('channel(s) not found: ' + ', '.join(sorted(rest)))
+    return {cid: name for name, cid in ids.items()}
+
+def unread_threads(chans):
+    """Walk the whole Threads view; return [(channel, thread_ts, newest_reply_ts)] for these channels."""
+    out, cursor = [], None
+    for _ in range(200):
+        kw = {'limit': 50}
+        if cursor: kw['current_ts'] = cursor
+        r = call('subscriptions.thread.getView', **kw)
+        if not r.get('ok'): die('subscriptions.thread.getView: %s' % r.get('error'))
+        page = r.get('threads', [])
+        for t in page:
+            root = t.get('root_msg', {})
+            if root.get('channel') in chans and t.get('unread_replies'):
+                newest = max([root.get('latest_reply') or '0'] +
+                             [x.get('ts', '0') for x in t['unread_replies']], key=float)
+                out.append((root['channel'], root.get('thread_ts') or root['ts'], newest))
+        if not r.get('has_more') or not page: break
+        nxt = page[-1].get('root_msg', {}).get('latest_reply')
+        if not nxt or nxt == cursor: break
+        cursor = nxt
+    return out
+
+def main():
+    args = sys.argv[1:]
+    dry = '--dry-run' in args
+    args = [a for a in args if a != '--dry-run']
+    if not args: die(__doc__)
+    chans = resolve(args)
+    total = 0
+    for rnd in range(6):  # marking can surface threads the paging missed; repeat until none
+        todo = unread_threads(chans)
+        counts = Counter(chans[c] for c, _, _ in todo)
+        print('unread threads:', dict(counts) or 0)
+        if not todo or dry: break
+        with ThreadPoolExecutor(8) as ex:
+            res = list(ex.map(lambda t: call('subscriptions.thread.mark', channel=t[0], thread_ts=t[1],
+                                             ts=t[2], read='1').get('ok', False), todo))
+        total += sum(res)
+        if not all(res): print('  %d of %d marks failed' % (res.count(False), len(res)))
+    if dry: return
+    for cid, name in chans.items():
+        h = call('conversations.history', channel=cid, limit=1)
+        if h.get('ok') and h.get('messages'):
+            r = call('conversations.mark', channel=cid, ts=h['messages'][0]['ts'])
+            print('channel %s: %s' % (name, 'marked read' if r.get('ok') else r.get('error')))
+    left = unread_threads(chans)
+    print('threads marked: %d; still unread: %d' % (total, len(left)))
+    sys.exit(1 if left else 0)
+
+main()
