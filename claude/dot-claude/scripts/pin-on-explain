@@ -6,11 +6,24 @@
 #                     session; a bare /pin marks the turn before it (pin -n 1)
 #   Stop:             a marker present -> remove it, run `pin` for this session's pane
 #
+#   request [N]:      run by the model from Bash when the user asks in words to pin
+#                     something; at the end of this turn, pin turn N (0 = this turn's
+#                     reply, 1 = the reply before it). Needs $CLAUDE_CODE_SESSION_ID.
+#
 # Set PIN_ON_EXPLAIN=0 to switch it off. The pane is $TMUX_PANE, or for a background
 # session the one pane titled with the session's name; with neither it does nothing.
 set -u
 [ "${PIN_ON_EXPLAIN:-1}" = 0 ] && exit 0
 HERE=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = request ]; then
+  n=${2:-0}
+  case $n in ''|*[!0-9]*) echo "pin-on-explain request: N must be a number" >&2; exit 2 ;; esac
+  sid=${CLAUDE_CODE_SESSION_ID:-}
+  [ -n "$sid" ] || { echo "pin-on-explain request: no CLAUDE_CODE_SESSION_ID" >&2; exit 2; }
+  d=${PIN_DIR:-/tmp/claude-pin}
+  mkdir -p "$d" && echo "$n" >"$d/.explain-$sid" && echo "turn $n will be pinned when this reply ends"
+  exit 0
+fi
 in=$(cat)
 ev=$(jq -r '.hook_event_name // ""' <<<"$in" 2>/dev/null)
 sid=$(jq -r '.session_id // ""' <<<"$in" 2>/dev/null)
@@ -22,7 +35,7 @@ if [ -z "$pane" ]; then
   name=$(jq -r --arg s "$sid" 'select(.sessionId == $s) | .name // empty' \
     "${CLAUDE_HOME:-$HOME/.claude}"/sessions/*.json 2>/dev/null | head -1)
   [ -n "$name" ] && pane=$(tmux list-panes -a -F '#{pane_id}	#{pane_title}' 2>/dev/null |
-    awk -F '\t' -v n="$name" '{ t = $2; sub(/^[^ ]+ /, "", t) } t == n { print $1 }' |
+    awk -F '\t' -v n="$name" '{ t = $2; sub(/^[^ ]+ /, "", t) } $2 == n || t == n { print $1 }' |
     awk 'NR == 1 { p = $0 } END { if (NR == 1) print p }')   # only if exactly one matches
 fi
 [ -n "$pane" ] || exit 0
