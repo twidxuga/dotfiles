@@ -83,6 +83,25 @@ TARGET=${PANE:+-t $PANE}
 if [ "$POPUP" = 1 ]; then
   tmux display-popup $TARGET -E -w 90% -h 90% -T " pinned turn (q to close) " "$VIEW"
 else
-  # stacked above the Claude pane (-v -b) and focused; quitting the pager closes it
-  tmux split-window $TARGET -v -b -l 45% "$VIEW"
+  # The first pin opens to the right of the Claude pane; later ones stack below the
+  # lowest pin of that pane, and the column is shared out evenly. Pin panes carry
+  # the pane option @claude_pin_of = the Claude pane's id. Focused; quitting the
+  # pager closes it.
+  [ -n "$PANE" ] || PANE=$(tmux display -p '#{pane_id}')
+  last=$(tmux list-panes -t "$PANE" -F '#{pane_top} #{pane_id} #{@claude_pin_of}' |
+    awk -v p="$PANE" '$3 == p' | sort -n | tail -1 | cut -d' ' -f2)
+  if [ -n "$last" ]; then
+    new=$(tmux split-window -t "$last" -v -P -F '#{pane_id}' "$VIEW")
+  else
+    new=$(tmux split-window -t "$PANE" -h -l 50% -P -F '#{pane_id}' "$VIEW")
+  fi
+  tmux set-option -p -t "$new" @claude_pin_of "$PANE"
+  pins=$(tmux list-panes -t "$PANE" -F '#{pane_id} #{@claude_pin_of}' | awk -v p="$PANE" '$2 == p { print $1 }')
+  n=$(printf '%s\n' "$pins" | grep -c .)
+  if [ "$n" -gt 1 ]; then
+    total=0
+    for q in $pins; do total=$((total + $(tmux display -p -t "$q" '#{pane_height}') + 1)); done
+    h=$((total / n - 1))
+    for q in $pins; do tmux resize-pane -t "$q" -y "$h" 2>/dev/null || true; done
+  fi
 fi

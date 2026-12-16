@@ -1,6 +1,6 @@
 ---
 name: pin
-description: Run the given prompt as a normal request, and when the reply ends pin the whole turn (prompt, tool calls and reply) to a tmux pane above the session, as C-g C-p does. Use when the user types /pin, or asks in words to pin a reply, questions or this turn to a pane ("pin those questions", "pin that").
+description: Run the given prompt as a normal request, and when the reply ends pin the whole turn (prompt, tool calls and reply) to a tmux pane on the right of the session (later pins stack below the first), as C-g C-p does. Use when the user types /pin, or asks in words to pin a reply, questions or this turn to a pane ("pin those questions", "pin that").
 argument-hint: "[prompt]  (none: pin the previous reply)"
 ---
 
