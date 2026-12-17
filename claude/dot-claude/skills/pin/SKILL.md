@@ -1,6 +1,6 @@
 ---
 name: pin
-description: Run the given prompt as a normal request, and when the reply ends pin the whole turn (prompt, tool calls and reply) to a tmux pane on the right of the session (later pins stack below the first), as C-g C-p does. Use when the user types /pin, or asks in words to pin a reply, questions or this turn to a pane ("pin those questions", "pin that").
+description: Run the given prompt as a normal request, and when the reply ends pin the whole turn (prompt, tool calls and reply) to a tmux pane on the right of the session (later pins stack below the first), as C-g C-p does. Use only when the user types /pin or /explain, or asks in words in their current prompt to pin or explain something ("pin those questions", "pin that"). Never pin on your own initiative.
 argument-hint: "[prompt]  (none: pin the previous reply)"
 ---
 
@@ -15,6 +15,13 @@ the turn is handled normally.
   request would normally get. Don't mention pinning, and don't change the format
   of the answer for the pane.
 - **Without a prompt:** the previous turn is pinned. Reply with just `Pinned.`
+
+## Only when asked
+
+Pin only when the user's current prompt asks for it: `/pin`, `/explain`, or the
+words pin or explain. Never pin on your own: not for urgent items, teammate or
+watcher reports, or because an earlier turn was pinned. The script refuses a
+request the prompt didn't ask for (exit 3); don't retry or work around it.
 
 ## When the user asks in words (no `/pin` typed)
 

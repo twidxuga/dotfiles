@@ -9,6 +9,9 @@
 #   request [N]:      run by the model from Bash when the user asks in words to pin
 #                     something; at the end of this turn, pin turn N (0 = this turn's
 #                     reply, 1 = the reply before it). Needs $CLAUDE_CODE_SESSION_ID.
+#                     Refused unless the user's own prompt this turn mentions pin or
+#                     explain (UserPromptSubmit leaves .allow-<sid>); messages from other
+#                     sessions, teammates and watcher ticks never allow it.
 #
 # Set PIN_ON_EXPLAIN=0 to switch it off. The pane is $TMUX_PANE, or for a background
 # session the one pane titled with the session's name; with neither it does nothing.
@@ -21,6 +24,9 @@ if [ "${1:-}" = request ]; then
   sid=${CLAUDE_CODE_SESSION_ID:-}
   [ -n "$sid" ] || { echo "pin-on-explain request: no CLAUDE_CODE_SESSION_ID" >&2; exit 2; }
   d=${PIN_DIR:-/tmp/claude-pin}
+  [ -e "$d/.allow-$sid" ] || {
+    echo "pin-on-explain request: refused, the user did not ask to pin or explain in this prompt; don't pin unasked" >&2
+    exit 3; }
   mkdir -p "$d" && echo "$n" >"$d/.explain-$sid" && echo "turn $n will be pinned when this reply ends"
   exit 0
 fi
@@ -43,6 +49,19 @@ DIR=${PIN_DIR:-/tmp/claude-pin}
 mark="$DIR/.explain-$sid"
 case $ev in
   UserPromptSubmit)
+    # may the model pin this turn on request? only when the user typed pin/explain
+    # (pasted text and messages from other sessions or watchers don't count)
+    allow="$DIR/.allow-$sid"
+    if jq -e '(.prompt // "")
+        | select(test("^\\s*(Another Claude session sent a message|<teammate-message|<cross-session-message|<task-notification)") | not)
+        | select(test("watcher tick") | not)
+        | gsub("<pasted_content[^>]*>[\\s\\S]*?</pasted_content>"; "")
+        | test("\\b(re-?)?(pin|pins|pinned|pinning|explain|explains|explained|explaining|explanation)\\b"; "i")' \
+        <<<"$in" >/dev/null 2>&1; then
+      mkdir -p "$DIR" && : >"$allow"
+    else
+      rm -f "$allow"
+    fi
     if jq -e '(.prompt // "") | test("^\\s*/pin\\s*$")' <<<"$in" >/dev/null 2>&1; then
       mkdir -p "$DIR" && echo 1 >"$mark"   # nothing asked: pin the previous turn
     elif jq -e '(.prompt // "") | test("^\\s*/(explain|pin)(\\s|$)")' <<<"$in" >/dev/null 2>&1; then
