@@ -34,7 +34,9 @@ alias pcd='cd "$(pbpaste)"'
 # alias to allow showing RSS in htop - best served with visudo + %admin ALL=(ALL) NOPASSWD: /opt/homebrew/bin/htop
 alias htop='sudo htop'
 alias localip="echo $(ifconfig | grep 'inet 192.168' | awk '{print $2}')"
-alias claude='env -u ANTHROPIC_API_KEY ~/.local/bin/claude --dangerously-skip-permissions'
+# Through the teamclaude proxy (account pool). --no-mitm: only Anthropic calls go via the proxy, so gh/aws/git in sessions do not depend on it. --auto-fallback: launch claude directly if the proxy is down.
+alias claude='env -u ANTHROPIC_API_KEY teamclaude run --no-mitm --auto-fallback -- --dangerously-skip-permissions'
+alias claude-direct='env -u ANTHROPIC_API_KEY ~/.local/bin/claude --dangerously-skip-permissions'
 
 
 # Copy stdin to the clipboard of whatever machine the terminal is on, via an
