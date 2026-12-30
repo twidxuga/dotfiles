@@ -24,7 +24,9 @@ font pango:monospace 8
 exec --no-startup-id dex --autostart --environment i3
 
 # Start tray icon capture
-exec --no-startup-id snixembed --fork 
+# snixembed can crash when i3 restarts (BadWindow), so respawn it. Keep this as
+# exec (not exec_always) and without --fork, or copies will pile up.
+exec --no-startup-id "while :; do snixembed; sleep 1; done"
 
 # The combination of xss-lock, nm-applet and pactl is a popular choice, so
 # they are included here as an example. Modify as you see fit.

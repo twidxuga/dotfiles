@@ -54,7 +54,7 @@ windows:
       # synchronize: after
       panes:
         - ncmpcpp
-        - ~/.config/ncmpcpp/cover.sh
+        - ~/.config/ncmpcpp/cover_chafa.sh
         - while true; do ncmpcpp -c ~/.config/ncmpcpp/config.visualization; done
   # - server: bundle exec rails s
   # - logs: tail -f log/development.log
